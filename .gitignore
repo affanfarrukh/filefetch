@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+*.db
+*.db-wal
+*.db-shm
+frontend/node_modules/
+frontend/dist/
+build/
+dist/
+python/
+unins*.exe
+unins*.dat
