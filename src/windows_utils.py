@@ -9,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
+from typing import Any, Iterator
 
 from src.config import SUPPORTED_EXTENSIONS, is_subpath
 
@@ -263,58 +265,89 @@ def start_ollama_service() -> tuple[bool, str]:
         return False, f"Could not start Ollama: {exc}"
 
 
-def install_ollama_windows() -> tuple[bool, str]:
-    """Install Ollama silently on Windows via winget or the official Windows installer."""
+OLLAMA_WINDOWS_SETUP_URL = "https://ollama.com/download/OllamaSetup.exe"
+
+
+def install_ollama_windows_stream() -> Iterator[dict[str, Any]]:
+    """Download and silently install Ollama on Windows, yielding live progress dicts."""
     if os.name != "nt":
-        return False, "Automatic Ollama installer is only supported on Windows."
+        yield {"phase": "error", "error": "Automatic Ollama installer is only supported on Windows."}
+        return
 
     existing = find_ollama_executable()
     if existing:
-        return True, f"Ollama is already installed at {existing}."
+        yield {
+            "phase": "already_installed",
+            "status": f"Ollama is already installed at {existing}.",
+            "percent": 100.0,
+        }
+        return
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    tmp_dir = Path(tempfile.gettempdir())
+    part_path = tmp_dir / "OllamaSetup.exe.part"
+    setup_path = tmp_dir / "OllamaSetup.exe"
 
-    # 1. Try winget first (built into Windows 10/11)
-    winget = shutil.which("winget")
-    if winget:
-        try:
-            proc = subprocess.run(
-                [
-                    winget,
-                    "install",
-                    "--id",
-                    "Ollama.Ollama",
-                    "-e",
-                    "--silent",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=300,
-                check=False,
-                creationflags=creationflags,
-            )
-            if proc.returncode == 0 or find_ollama_executable():
-                return True, "Installed Ollama via winget."
-        except Exception:
-            pass
-
-    # 2. Fallback: download official OllamaSetup.exe and run silent install
     try:
         import requests
 
-        setup_path = Path(tempfile.gettempdir()) / "OllamaSetup.exe"
+        yield {
+            "phase": "downloading",
+            "status": "Connecting to ollama.com...",
+            "completed": 0,
+            "total": 0,
+            "percent": 0.0,
+        }
+
         with requests.get(
-            "https://ollama.com/download/OllamaSetup.exe",
+            OLLAMA_WINDOWS_SETUP_URL,
             stream=True,
-            timeout=120,
+            timeout=(15.0, 60.0),
         ) as resp:
             resp.raise_for_status()
-            with setup_path.open("wb") as fh:
+            total_bytes = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            last_emit_time = 0.0
+            last_emit_pct = -1.0
+
+            with part_path.open("wb") as fh:
                 for chunk in resp.iter_content(chunk_size=1024 * 256):
-                    if chunk:
-                        fh.write(chunk)
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
+                    pct = round((downloaded / total_bytes) * 100.0, 1) if total_bytes > 0 else None
+                    if (
+                        now - last_emit_time >= 0.35
+                        or (pct is not None and pct - last_emit_pct >= 1.0)
+                        or (total_bytes > 0 and downloaded >= total_bytes)
+                    ):
+                        last_emit_time = now
+                        if pct is not None:
+                            last_emit_pct = pct
+                        yield {
+                            "phase": "downloading",
+                            "status": "Downloading Ollama installer...",
+                            "completed": downloaded,
+                            "total": total_bytes,
+                            "percent": pct if pct is not None else 15.0,
+                        }
+
+        if setup_path.exists():
+            try:
+                setup_path.unlink()
+            except OSError:
+                pass
+        part_path.replace(setup_path)
+
+        yield {
+            "phase": "installing",
+            "status": "Installing Ollama silently (extracting runtime, ~30–60s)...",
+            "completed": total_bytes,
+            "total": total_bytes,
+            "percent": 92.0,
+        }
 
         proc = subprocess.run(
             [str(setup_path), "/VERYSILENT", "/NORESTART"],
@@ -324,9 +357,52 @@ def install_ollama_windows() -> tuple[bool, str]:
             check=False,
             creationflags=creationflags,
         )
-        if proc.returncode == 0 or find_ollama_executable():
-            return True, "Installed Ollama via official Windows installer."
-        return False, f"Ollama installer exited with code {proc.returncode}."
+
+        # Clean up ~1.1 GB downloaded installer right away so Temp doesn't stay bloated
+        try:
+            setup_path.unlink()
+        except OSError:
+            pass
+
+        if proc.returncode != 0 and not find_ollama_executable():
+            yield {
+                "phase": "error",
+                "error": f"Ollama installer exited with code {proc.returncode}.",
+            }
+            return
+
+        yield {
+            "phase": "starting",
+            "status": "Starting local Ollama service...",
+            "percent": 96.0,
+        }
+        start_ollama_service()
+
+        yield {
+            "phase": "done",
+            "status": "Ollama installed and ready.",
+            "percent": 100.0,
+        }
     except Exception as exc:
-        return False, f"Automatic Ollama installation failed: {exc}"
+        for p in (part_path, setup_path):
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        yield {
+            "phase": "error",
+            "error": f"Automatic Ollama installation failed: {exc}",
+        }
+
+
+def install_ollama_windows() -> tuple[bool, str]:
+    """Install Ollama silently on Windows (direct streaming installer, no winget stall)."""
+    last_msg = "Installed Ollama."
+    for ev in install_ollama_windows_stream():
+        if ev.get("error"):
+            return False, str(ev["error"])
+        if ev.get("status"):
+            last_msg = str(ev["status"])
+    return True, last_msg
 

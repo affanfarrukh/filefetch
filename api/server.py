@@ -38,6 +38,7 @@ from src.windows_utils import (
     find_ollama_executable,
     get_system_memory_gb,
     install_ollama_windows,
+    install_ollama_windows_stream,
     normalize_folder_input,
     open_original_file,
     pick_folder_dialog,
@@ -238,7 +239,7 @@ def create_app(
     frontend_dist_dir: Path | None = None,
 ) -> FastAPI:
     """Create a localhost-only FastAPI application instance."""
-    app = FastAPI(title=APP_NAME, version="1.2.0", docs_url=None, redoc_url=None)
+    app = FastAPI(title=APP_NAME, version="1.2.1", docs_url=None, redoc_url=None)
 
     # Allow Vite dev server during local development only (strictly localhost origins)
     app.add_middleware(
@@ -780,6 +781,65 @@ def create_app(
                 break
             time.sleep(0.5)
         return {"ok": True, "message": msg, "ollama_running": client.is_available()}
+
+    @app.post("/api/setup/install-ollama-stream")
+    def install_ollama_stream() -> StreamingResponse:
+        def event_stream():
+            q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+            def worker() -> None:
+                try:
+                    for ev in install_ollama_windows_stream():
+                        if ev.get("phase") == "done":
+                            q.put(
+                                {
+                                    "phase": "starting",
+                                    "status": "Waiting for local Ollama service on 127.0.0.1:11434...",
+                                    "percent": 98.0,
+                                }
+                            )
+                            for _ in range(20):
+                                if client.is_available():
+                                    break
+                                time.sleep(0.5)
+                            q.put(
+                                {
+                                    "phase": "done",
+                                    "status": (
+                                        "Ollama installed and running locally."
+                                        if client.is_available()
+                                        else "Ollama installed. Click Start Ollama if not yet running."
+                                    ),
+                                    "percent": 100.0,
+                                }
+                            )
+                        else:
+                            q.put(ev)
+                except Exception as exc:
+                    q.put({"phase": "error", "error": str(exc)})
+                finally:
+                    q.put(None)
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+
+            while True:
+                try:
+                    item = q.get(timeout=0.5)
+                except queue.Empty:
+                    if not thread.is_alive():
+                        break
+                    yield ": keep-alive\n\n"
+                    continue
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item)}\n\n"
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/setup/pull-model")
     def pull_model(payload: PullModelRequest) -> StreamingResponse:

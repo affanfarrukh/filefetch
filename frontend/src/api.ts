@@ -265,6 +265,46 @@ export async function installOllamaApi(): Promise<{
   return jsonRequest("/api/setup/install-ollama", { method: "POST" });
 }
 
+export async function installOllamaStreamApi(
+  onProgress: (event: PullProgressEvent) => void
+): Promise<void> {
+  const resp = await fetch("/api/setup/install-ollama-stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+  });
+  if (!resp.ok || !resp.body) {
+    const data = await resp.json().catch(() => ({}));
+    throw new Error(
+      typeof data?.detail === "string"
+        ? data.detail
+        : `Ollama installation failed (HTTP ${resp.status})`
+    );
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop() ?? "";
+    for (const part of parts) {
+      const line = part.trim();
+      if (!line.startsWith("data:")) continue;
+      const rawJson = line.slice(5).trim();
+      if (!rawJson) continue;
+      const parsed = JSON.parse(rawJson) as PullProgressEvent;
+      onProgress(parsed);
+      if (parsed.error) {
+        throw new Error(parsed.error);
+      }
+    }
+  }
+}
+
 export async function pullModelStreamApi(
   model: string,
   onProgress: (event: PullProgressEvent) => void

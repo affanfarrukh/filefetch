@@ -2,7 +2,7 @@
 ; Build with: powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
 
 #define MyAppName "FileFetch"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.2.1"
 #define MyAppPublisher "FileFetch"
 
 [Setup]
@@ -43,10 +43,7 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\python\pythonw.exe"; Param
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\desktop_app.py"""; WorkingDir: "{app}"; IconFilename: "{app}\assets\app_icon.ico"; Tasks: desktopicon
 
 [Run]
-; Install Ollama silently during setup ONLY if user kept it checked and Ollama is not already installed
-Filename: "{app}\python\pythonw.exe"; Parameters: "-c ""import sys; sys.path.insert(0, r'{app}'); from src.windows_utils import install_ollama_windows; install_ollama_windows()"""; WorkingDir: "{app}"; StatusMsg: "Checking and installing Ollama local AI runtime..."; Flags: runhidden waituntilterminated; Check: ShouldInstallOllama
-
-; Launch FileFetch after install (first launch automatically shows live download progress bar for chosen models)
+; Launch FileFetch immediately after install (first launch installs Ollama & selected models with a live progress bar)
 Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\desktop_app.py"""; WorkingDir: "{app}"; Description: "Launch {#MyAppName} now"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
@@ -69,11 +66,6 @@ begin
     FileExists(ExpandConstant('{pf}\Ollama\ollama.exe'));
 end;
 
-function ShouldInstallOllama(): Boolean;
-begin
-  Result := ModelPage.Values[IdxOllama] and (not IsOllamaAlreadyInstalled());
-end;
-
 procedure InitializeWizard();
 var
   OllamaLabel: String;
@@ -82,7 +74,7 @@ begin
     wpSelectDir,
     'Select Local AI Models',
     'Choose optional local AI models for offline Ask mode and Hybrid Search.',
-    'FileFetch runs 100% locally. Selected models will download automatically with a live progress bar on first launch (any model already installed on this PC is skipped automatically). You can also uncheck all models to use offline keyword Search only.',
+    'FileFetch installs in seconds. Ollama and any selected models will download automatically with a live progress bar on first launch (anything already installed on this PC is skipped automatically). You can also uncheck all models to use offline Search only.',
     False,
     False
   );
@@ -90,7 +82,7 @@ begin
   if IsOllamaAlreadyInstalled() then
     OllamaLabel := 'Ollama local AI runtime (already installed on this PC — will reuse)'
   else
-    OllamaLabel := 'Install Ollama local AI runtime automatically (recommended for Ask mode)';
+    OllamaLabel := 'Download & install Ollama local AI runtime (~1.1 GB, live progress bar on first launch)';
 
   IdxOllama := ModelPage.Add(OllamaLabel);
   IdxPhi3 := ModelPage.Add('Phi-3 Mini (phi3:mini — ~2.2 GB, fast chat model for 8 GB+ RAM)');

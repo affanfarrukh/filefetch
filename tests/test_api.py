@@ -277,4 +277,33 @@ def test_api_storage_status_and_move_index_folder(tmp_path: Path) -> None:
     assert "DELTA-909" in r_q.json()["results"][0]["content"]
 
 
+def test_api_install_ollama_stream_reports_progress(tmp_path: Path) -> None:
+    import json
+
+    mock_llm = MockOllamaClient(available=True, models=[])
+    client = _make_client(tmp_path, mock_llm)
+
+    fake_events = [
+        {"phase": "downloading", "status": "Downloading Ollama installer...", "completed": 512, "total": 1024, "percent": 50.0},
+        {"phase": "installing", "status": "Installing Ollama silently...", "completed": 1024, "total": 1024, "percent": 92.0},
+        {"phase": "done", "status": "Ollama installed and ready.", "percent": 100.0},
+    ]
+
+    with patch("api.server.install_ollama_windows_stream", return_value=iter(fake_events)):
+        r = client.post("/api/setup/install-ollama-stream")
+
+    assert r.status_code == 200
+    events = [
+        json.loads(line[5:].strip())
+        for line in r.text.splitlines()
+        if line.startswith("data:")
+    ]
+    phases = [e.get("phase") for e in events]
+    assert "downloading" in phases
+    assert "installing" in phases
+    assert phases[-1] == "done"
+    assert events[-1]["percent"] == 100.0
+
+
+
 

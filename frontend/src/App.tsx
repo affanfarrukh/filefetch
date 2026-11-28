@@ -9,7 +9,7 @@ import {
   fetchStorageStatusApi,
   fetchWorkspaceFiles,
   fetchWorkspaces,
-  installOllamaApi,
+  installOllamaStreamApi,
   moveStorageApi,
   openOriginalFileApi,
   pickFolderNative,
@@ -212,13 +212,27 @@ export default function App() {
     setShowSetupModal(true);
     try {
       let currentStatus = st;
+      const needInstallOllama = Boolean(
+        plan.install_ollama && !currentStatus.ollama_running && !currentStatus.ollama_installed
+      );
+      const totalSteps = (needInstallOllama ? 1 : 0) + plan.models.length;
+      let stepIdx = 0;
+
       if (plan.install_ollama && !currentStatus.ollama_running) {
         if (currentStatus.ollama_installed) {
           setSetupFeedback("Starting local Ollama service...");
           await startOllamaApi();
         } else {
-          setSetupFeedback("Installing Ollama local AI runtime...");
-          await installOllamaApi();
+          stepIdx += 1;
+          setPlanQueueInfo(totalSteps > 1 ? `Step ${stepIdx} of ${totalSteps}` : null);
+          setInstallingOllama(true);
+          setPullingModel("Ollama runtime");
+          setPullProgress({ status: "connecting to ollama.com...", percent: 0 });
+          await installOllamaStreamApi((ev) => {
+            setPullProgress(ev);
+          });
+          setInstallingOllama(false);
+          setPullingModel(null);
         }
         currentStatus = await fetchSetupStatus();
         setSetupStatus(currentStatus);
@@ -235,7 +249,8 @@ export default function App() {
 
         for (let i = 0; i < plan.models.length; i += 1) {
           const modelName = plan.models[i];
-          setPlanQueueInfo(`Step ${i + 1} of ${plan.models.length}`);
+          stepIdx += 1;
+          setPlanQueueInfo(`Step ${stepIdx} of ${totalSteps}`);
 
           if (
             installedSet.has(modelName) ||
@@ -265,6 +280,7 @@ export default function App() {
 
       await clearSetupPlanApi();
     } catch (err) {
+      setInstallingOllama(false);
       setPullingModel(null);
       setPlanQueueInfo(null);
       setSetupFeedback(
@@ -658,15 +674,22 @@ export default function App() {
 
   const handleInstallOllama = async () => {
     setInstallingOllama(true);
-    setSetupFeedback("Installing Ollama silently for Windows... this may take 1-2 minutes.");
+    setPullingModel("Ollama runtime");
+    setPullProgress({ status: "Connecting to ollama.com...", percent: 0 });
+    setSetupFeedback(null);
     try {
-      const resp = await installOllamaApi();
-      setSetupFeedback(resp.message);
+      let lastStatus = "Ollama installed and running locally.";
+      await installOllamaStreamApi((ev) => {
+        setPullProgress(ev);
+        if (ev.status) lastStatus = ev.status;
+      });
+      setSetupFeedback(lastStatus);
       await loadSetup(false);
     } catch (err) {
       setSetupFeedback(err instanceof Error ? err.message : String(err));
     } finally {
       setInstallingOllama(false);
+      setPullingModel(null);
     }
   };
 
@@ -1665,7 +1688,9 @@ export default function App() {
                   <div className="row-between">
                     <strong>
                       {planQueueInfo ? `${planQueueInfo} · ` : ""}
-                      Downloading {pullingModel}: {pullProgress.status}
+                      {pullingModel === "Ollama runtime"
+                        ? pullProgress.status || "Installing Ollama..."
+                        : `Downloading ${pullingModel}: ${pullProgress.status}`}
                     </strong>
                     <span>
                       {pullProgress.total && pullProgress.total > 0

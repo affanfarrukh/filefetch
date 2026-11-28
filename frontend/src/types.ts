@@ -157,6 +157,7 @@ export interface SetupStatus {
 }
 
 export interface PullProgressEvent {
+  phase?: string;
   status?: string;
   completed?: number;
   total?: number;
