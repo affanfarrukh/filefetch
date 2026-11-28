@@ -24,11 +24,15 @@ from src.config import (
     DEFAULT_OLLAMA_URL,
     DEFAULT_TOP_K,
     get_configured_index_dir,
+    get_configured_ollama_dir,
     get_data_dir,
     get_db_path,
     get_default_app_data_dir,
+    get_effective_ollama_models_dir,
     is_subpath,
     save_configured_index_dir,
+    save_configured_ollama_dir,
+    save_configured_ollama_models_dir,
 )
 from src.database import IndexDatabase
 from src.indexer import refresh_workspace
@@ -42,6 +46,7 @@ from src.windows_utils import (
     normalize_folder_input,
     open_original_file,
     pick_folder_dialog,
+    set_windows_user_env,
     start_ollama_service,
 )
 
@@ -117,6 +122,16 @@ class StartRefreshRequest(BaseModel):
 class MoveStorageRequest(BaseModel):
     target_dir: str = Field(min_length=1)
     move_existing: bool = True
+
+
+class InstallOllamaRequest(BaseModel):
+    ollama_dir: str | None = None
+    models_dir: str | None = None
+
+
+class UpdateAIStorageRequest(BaseModel):
+    ollama_dir: str | None = None
+    models_dir: str | None = None
 
 
 class BackgroundIndexManager:
@@ -239,7 +254,7 @@ def create_app(
     frontend_dist_dir: Path | None = None,
 ) -> FastAPI:
     """Create a localhost-only FastAPI application instance."""
-    app = FastAPI(title=APP_NAME, version="1.2.1", docs_url=None, redoc_url=None)
+    app = FastAPI(title=APP_NAME, version="1.3.0", docs_url=None, redoc_url=None)
 
     # Allow Vite dev server during local development only (strictly localhost origins)
     app.add_middleware(
@@ -685,14 +700,34 @@ def create_app(
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return {
+                out: dict[str, Any] = {
                     "install_ollama": bool(data.get("install_ollama", False)),
                     "models": [str(m).strip() for m in (data.get("models") or []) if str(m).strip()],
                     "pending": bool(data.get("pending", False)),
                 }
+                if data.get("ollama_dir"):
+                    out["ollama_dir"] = str(data["ollama_dir"]).strip()
+                if data.get("ollama_models_dir"):
+                    out["ollama_models_dir"] = str(data["ollama_models_dir"]).strip()
+                return out
         except Exception:
             return None
         return None
+
+    def _default_ollama_install_dir() -> Path:
+        if os.name == "nt":
+            local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+            return (base / "Programs" / "Ollama").resolve()
+        return (Path.home() / ".local" / "bin").resolve()
+
+    def _effective_ollama_install_dir(ollama_exe: str | None) -> str:
+        if ollama_exe:
+            return str(Path(ollama_exe).resolve().parent)
+        configured = get_configured_ollama_dir()
+        if configured is not None:
+            return str(configured)
+        return str(_default_ollama_install_dir())
 
     @app.get("/api/setup/status")
     def setup_status() -> dict[str, Any]:
@@ -706,6 +741,15 @@ def create_app(
         detect_embed = getattr(client, "detect_embedding_model", None)
         active_embed = detect_embed() if (detect_embed and status.available) else None
         plan = _read_setup_plan()
+
+        models_dir_path = get_effective_ollama_models_dir()
+        try:
+            probe_dir = models_dir_path if models_dir_path.exists() else models_dir_path.parent
+            while not probe_dir.exists() and probe_dir.parent != probe_dir:
+                probe_dir = probe_dir.parent
+            models_free_gb = round(shutil.disk_usage(probe_dir).free / (1024 ** 3), 2)
+        except OSError:
+            models_free_gb = 0.0
 
         recommended = []
         for item in RECOMMENDED_MODELS:
@@ -729,6 +773,9 @@ def create_app(
         return {
             "ollama_installed": bool(ollama_exe) or status.available,
             "ollama_executable": ollama_exe,
+            "ollama_install_dir": _effective_ollama_install_dir(ollama_exe),
+            "ollama_models_dir": str(models_dir_path),
+            "ollama_models_free_gb": models_free_gb,
             "ollama_running": status.available,
             "ollama_error": status.error,
             "installed_models": chat_models,
@@ -741,6 +788,52 @@ def create_app(
             "recommended_models": recommended,
             "pending_plan": plan if has_pending_plan else None,
             "needs_first_run_setup": has_pending_plan or (not status.available) or (len(chat_models) == 0),
+        }
+
+    @app.post("/api/setup/ai-storage")
+    def update_ai_storage(payload: UpdateAIStorageRequest) -> dict[str, Any]:
+        clean_ollama = (payload.ollama_dir or "").strip().strip('"').strip("'")
+        clean_models = (payload.models_dir or "").strip().strip('"').strip("'")
+        if not clean_ollama and not clean_models:
+            raise HTTPException(status_code=400, detail="Provide an Ollama folder or AI models folder.")
+
+        notes: list[str] = []
+        chosen_ollama_dir = _effective_ollama_install_dir(find_ollama_executable())
+        chosen_models_dir = str(get_effective_ollama_models_dir())
+
+        if clean_ollama:
+            try:
+                p_ol = Path(clean_ollama).expanduser().resolve()
+                p_ol.mkdir(parents=True, exist_ok=True)
+                chosen_ollama_dir = str(p_ol)
+                if db_path is None:
+                    save_configured_ollama_dir(p_ol)
+                notes.append(f"Ollama install folder set to {p_ol}")
+            except OSError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid Ollama folder: {exc}") from exc
+
+        if clean_models:
+            try:
+                p_mod = Path(clean_models).expanduser().resolve()
+                p_mod.mkdir(parents=True, exist_ok=True)
+                chosen_models_dir = str(p_mod)
+                if db_path is None:
+                    save_configured_ollama_models_dir(p_mod)
+                    set_windows_user_env("OLLAMA_MODELS", str(p_mod))
+                notes.append(f"AI models folder (OLLAMA_MODELS) set to {p_mod}")
+            except OSError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid AI models folder: {exc}") from exc
+
+        restart_hint = (
+            " Restart Ollama (quit from the Windows tray and click Start Ollama) so newly downloaded models save there."
+            if (clean_models and client.is_available())
+            else ""
+        )
+        return {
+            "ok": True,
+            "message": "; ".join(notes) + "." + restart_hint,
+            "ollama_install_dir": chosen_ollama_dir,
+            "ollama_models_dir": chosen_models_dir,
         }
 
     @app.post("/api/setup/clear-plan")
@@ -770,8 +863,10 @@ def create_app(
         return {"ok": True, "message": "Started Ollama service; click Check in a moment if not ready yet."}
 
     @app.post("/api/setup/install-ollama")
-    def install_ollama() -> dict[str, Any]:
-        ok, msg = install_ollama_windows()
+    def install_ollama(payload: InstallOllamaRequest | None = None) -> dict[str, Any]:
+        ol_dir = Path(payload.ollama_dir.strip()) if (payload and payload.ollama_dir and payload.ollama_dir.strip()) else None
+        mod_dir = Path(payload.models_dir.strip()) if (payload and payload.models_dir and payload.models_dir.strip()) else None
+        ok, msg = install_ollama_windows(install_dir=ol_dir, models_dir=mod_dir)
         if not ok:
             raise HTTPException(status_code=500, detail=msg)
         # Try starting immediately after installation
@@ -783,13 +878,26 @@ def create_app(
         return {"ok": True, "message": msg, "ollama_running": client.is_available()}
 
     @app.post("/api/setup/install-ollama-stream")
-    def install_ollama_stream() -> StreamingResponse:
+    def install_ollama_stream(payload: InstallOllamaRequest | None = None) -> StreamingResponse:
+        ol_dir = (
+            Path(payload.ollama_dir.strip().strip('"').strip("'"))
+            if (payload and payload.ollama_dir and payload.ollama_dir.strip())
+            else None
+        )
+        mod_dir = (
+            Path(payload.models_dir.strip().strip('"').strip("'"))
+            if (payload and payload.models_dir and payload.models_dir.strip())
+            else None
+        )
+
         def event_stream():
             q: queue.Queue[dict[str, Any] | None] = queue.Queue()
 
             def worker() -> None:
                 try:
-                    for ev in install_ollama_windows_stream():
+                    for ev in install_ollama_windows_stream(
+                        install_dir=ol_dir, models_dir=mod_dir
+                    ):
                         if ev.get("phase") == "done":
                             q.put(
                                 {

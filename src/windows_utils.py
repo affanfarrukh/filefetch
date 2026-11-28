@@ -13,7 +13,14 @@ import time
 from pathlib import Path
 from typing import Any, Iterator
 
-from src.config import SUPPORTED_EXTENSIONS, is_subpath
+from src.config import (
+    SUPPORTED_EXTENSIONS,
+    get_configured_ollama_dir,
+    get_configured_ollama_models_dir,
+    is_subpath,
+    save_configured_ollama_dir,
+    save_configured_ollama_models_dir,
+)
 
 _PICKER_LOCK = threading.Lock()
 
@@ -227,8 +234,42 @@ def get_system_memory_gb() -> tuple[float, float]:
     return 0.0, 0.0
 
 
+def set_windows_user_env(name: str, value: str) -> bool:
+    """Persist a user-level environment variable on Windows (HKCU\\Environment) and in this process."""
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return False
+    os.environ[name] = cleaned
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, cleaned)
+        # Broadcast WM_SETTINGCHANGE so newly started apps pick up the new env var immediately
+        try:
+            ctypes.windll.user32.SendMessageTimeoutW(
+                0xFFFF, 0x001A, 0, "Environment", 0x0002, 2000, None
+            )
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
 def find_ollama_executable() -> str | None:
-    """Locate ollama.exe on PATH or in the standard Windows install location."""
+    """Locate ollama.exe in custom configured dir, PATH, or standard Windows locations."""
+    configured_dir = get_configured_ollama_dir()
+    if configured_dir is not None:
+        custom_exe = configured_dir / "ollama.exe"
+        if custom_exe.is_file():
+            return str(custom_exe)
+
     on_path = shutil.which("ollama")
     if on_path:
         return on_path
@@ -244,15 +285,22 @@ def find_ollama_executable() -> str | None:
 
 
 def start_ollama_service() -> tuple[bool, str]:
-    """Start Ollama locally in the background if installed."""
+    """Start Ollama locally in the background if installed (respecting custom OLLAMA_MODELS)."""
     exe = find_ollama_executable()
     if not exe:
         return False, "Ollama is not installed on this computer."
     try:
+        env = os.environ.copy()
+        models_dir = get_configured_ollama_models_dir()
+        if models_dir is not None:
+            models_dir.mkdir(parents=True, exist_ok=True)
+            env["OLLAMA_MODELS"] = str(models_dir)
+
         kwargs: dict = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
             "stdin": subprocess.DEVNULL,
+            "env": env,
         }
         if os.name == "nt":
             kwargs["creationflags"] = (
@@ -268,11 +316,31 @@ def start_ollama_service() -> tuple[bool, str]:
 OLLAMA_WINDOWS_SETUP_URL = "https://ollama.com/download/OllamaSetup.exe"
 
 
-def install_ollama_windows_stream() -> Iterator[dict[str, Any]]:
+def install_ollama_windows_stream(
+    *,
+    install_dir: Path | None = None,
+    models_dir: Path | None = None,
+) -> Iterator[dict[str, Any]]:
     """Download and silently install Ollama on Windows, yielding live progress dicts."""
     if os.name != "nt":
         yield {"phase": "error", "error": "Automatic Ollama installer is only supported on Windows."}
         return
+
+    target_models_dir = (
+        Path(models_dir).expanduser().resolve()
+        if models_dir is not None
+        else get_configured_ollama_models_dir()
+    )
+    if target_models_dir is not None:
+        target_models_dir.mkdir(parents=True, exist_ok=True)
+        save_configured_ollama_models_dir(target_models_dir)
+        set_windows_user_env("OLLAMA_MODELS", str(target_models_dir))
+
+    target_install_dir = (
+        Path(install_dir).expanduser().resolve()
+        if install_dir is not None
+        else get_configured_ollama_dir()
+    )
 
     existing = find_ollama_executable()
     if existing:
@@ -284,7 +352,17 @@ def install_ollama_windows_stream() -> Iterator[dict[str, Any]]:
         return
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    tmp_dir = Path(tempfile.gettempdir())
+
+    # Download temporary installer onto the destination drive when customized so a tight C: drive never fills up
+    if target_install_dir is not None:
+        try:
+            target_install_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir = target_install_dir
+        except OSError:
+            tmp_dir = Path(tempfile.gettempdir())
+    else:
+        tmp_dir = Path(tempfile.gettempdir())
+
     part_path = tmp_dir / "OllamaSetup.exe.part"
     setup_path = tmp_dir / "OllamaSetup.exe"
 
@@ -341,16 +419,25 @@ def install_ollama_windows_stream() -> Iterator[dict[str, Any]]:
                 pass
         part_path.replace(setup_path)
 
+        install_label = (
+            f"Installing Ollama to {target_install_dir} (~30–60s)..."
+            if target_install_dir is not None
+            else "Installing Ollama silently (extracting runtime, ~30–60s)..."
+        )
         yield {
             "phase": "installing",
-            "status": "Installing Ollama silently (extracting runtime, ~30–60s)...",
+            "status": install_label,
             "completed": total_bytes,
             "total": total_bytes,
             "percent": 92.0,
         }
 
+        cmd = [str(setup_path), "/VERYSILENT", "/NORESTART"]
+        if target_install_dir is not None:
+            cmd.append(f"/DIR={target_install_dir}")
+
         proc = subprocess.run(
-            [str(setup_path), "/VERYSILENT", "/NORESTART"],
+            cmd,
             capture_output=True,
             text=True,
             timeout=300,
@@ -363,6 +450,9 @@ def install_ollama_windows_stream() -> Iterator[dict[str, Any]]:
             setup_path.unlink()
         except OSError:
             pass
+
+        if target_install_dir is not None and (target_install_dir / "ollama.exe").is_file():
+            save_configured_ollama_dir(target_install_dir)
 
         if proc.returncode != 0 and not find_ollama_executable():
             yield {
@@ -396,10 +486,14 @@ def install_ollama_windows_stream() -> Iterator[dict[str, Any]]:
         }
 
 
-def install_ollama_windows() -> tuple[bool, str]:
+def install_ollama_windows(
+    *,
+    install_dir: Path | None = None,
+    models_dir: Path | None = None,
+) -> tuple[bool, str]:
     """Install Ollama silently on Windows (direct streaming installer, no winget stall)."""
     last_msg = "Installed Ollama."
-    for ev in install_ollama_windows_stream():
+    for ev in install_ollama_windows_stream(install_dir=install_dir, models_dir=models_dir):
         if ev.get("error"):
             return False, str(ev["error"])
         if ev.get("status"):

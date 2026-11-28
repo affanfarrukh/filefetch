@@ -17,6 +17,7 @@ import {
   runQueryStreamApi,
   startOllamaApi,
   startRefreshAsyncApi,
+  updateAIStorageApi,
 } from "./api";
 import type {
   AnswerResponse,
@@ -172,6 +173,9 @@ export default function App() {
   const [planQueueInfo, setPlanQueueInfo] = useState<string | null>(null);
   const [customPullName, setCustomPullName] = useState("");
   const [setupFeedback, setSetupFeedback] = useState<string | null>(null);
+  const [ollamaDirInput, setOllamaDirInput] = useState("");
+  const [modelsDirInput, setModelsDirInput] = useState("");
+  const [savingAiStorage, setSavingAiStorage] = useState(false);
   const autoPlanRanRef = useRef(false);
 
   // Index storage location state
@@ -228,9 +232,15 @@ export default function App() {
           setInstallingOllama(true);
           setPullingModel("Ollama runtime");
           setPullProgress({ status: "connecting to ollama.com...", percent: 0 });
-          await installOllamaStreamApi((ev) => {
-            setPullProgress(ev);
-          });
+          await installOllamaStreamApi(
+            (ev) => {
+              setPullProgress(ev);
+            },
+            {
+              ollamaDir: plan.ollama_dir || undefined,
+              modelsDir: plan.ollama_models_dir || undefined,
+            }
+          );
           setInstallingOllama(false);
           setPullingModel(null);
         }
@@ -293,6 +303,12 @@ export default function App() {
     try {
       const st = await fetchSetupStatus();
       setSetupStatus(st);
+      if (st.ollama_install_dir) {
+        setOllamaDirInput((prev) => prev || st.ollama_install_dir || "");
+      }
+      if (st.ollama_models_dir) {
+        setModelsDirInput((prev) => prev || st.ollama_models_dir || "");
+      }
       if (st.installed_models.length > 0) {
         setSelectedModel((prev) =>
           prev && st.installed_models.includes(prev) ? prev : st.installed_models[0]
@@ -679,10 +695,16 @@ export default function App() {
     setSetupFeedback(null);
     try {
       let lastStatus = "Ollama installed and running locally.";
-      await installOllamaStreamApi((ev) => {
-        setPullProgress(ev);
-        if (ev.status) lastStatus = ev.status;
-      });
+      await installOllamaStreamApi(
+        (ev) => {
+          setPullProgress(ev);
+          if (ev.status) lastStatus = ev.status;
+        },
+        {
+          ollamaDir: ollamaDirInput.trim() || undefined,
+          modelsDir: modelsDirInput.trim() || undefined,
+        }
+      );
       setSetupFeedback(lastStatus);
       await loadSetup(false);
     } catch (err) {
@@ -690,6 +712,45 @@ export default function App() {
     } finally {
       setInstallingOllama(false);
       setPullingModel(null);
+    }
+  };
+
+  const handleBrowseAiFolder = async (which: "ollama" | "models") => {
+    const initial = which === "ollama" ? ollamaDirInput : modelsDirInput;
+    try {
+      const { folderPath, error } = await pickFolderNative(initial || undefined);
+      if (error) {
+        setSetupFeedback(error);
+        return;
+      }
+      if (folderPath) {
+        if (which === "ollama") {
+          setOllamaDirInput(folderPath);
+        } else {
+          setModelsDirInput(folderPath);
+        }
+      }
+    } catch (err) {
+      setSetupFeedback(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSaveAiStorage = async () => {
+    setSavingAiStorage(true);
+    setSetupFeedback(null);
+    try {
+      const resp = await updateAIStorageApi({
+        ollama_dir: !setupStatus?.ollama_installed ? ollamaDirInput.trim() || null : null,
+        models_dir: modelsDirInput.trim() || null,
+      });
+      setOllamaDirInput(resp.ollama_install_dir);
+      setModelsDirInput(resp.ollama_models_dir);
+      setSetupFeedback(resp.message);
+      await loadSetup(false);
+    } catch (err) {
+      setSetupFeedback(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingAiStorage(false);
     }
   };
 
@@ -1600,6 +1661,101 @@ export default function App() {
                     </button>
                   )}
                 </div>
+              </div>
+
+              {/* AI Storage Locations (choose D: or another drive before downloading) */}
+              <div
+                className="model-card"
+                style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}
+              >
+                <div className="row-between">
+                  <strong>Storage Locations for Ollama &amp; Models</strong>
+                  {setupStatus?.ollama_models_free_gb != null && setupStatus.ollama_models_free_gb > 0 && (
+                    <span className="small-muted">
+                      {setupStatus.ollama_models_free_gb} GB free on models drive
+                    </span>
+                  )}
+                </div>
+
+                {!setupStatus?.ollama_installed && (
+                  <div>
+                    <label className="field-label" htmlFor="setup-ollama-dir">
+                      Ollama install folder (~3–4 GB)
+                    </label>
+                    <div className="row">
+                      <input
+                        id="setup-ollama-dir"
+                        className="input"
+                        placeholder="e.g., D:\FileFetchData\ollama"
+                        value={ollamaDirInput}
+                        onChange={(e) => setOllamaDirInput(e.target.value)}
+                        disabled={installingOllama || Boolean(pullingModel) || savingAiStorage}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={installingOllama || Boolean(pullingModel) || savingAiStorage}
+                        onClick={() => void handleBrowseAiFolder("ollama")}
+                      >
+                        Browse...
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="field-label" htmlFor="setup-models-dir">
+                    Local AI models folder (<code>OLLAMA_MODELS</code>, ~2.5+ GB)
+                  </label>
+                  <div className="row">
+                    <input
+                      id="setup-models-dir"
+                      className="input"
+                      placeholder="e.g., D:\FileFetchData\models"
+                      value={modelsDirInput}
+                      onChange={(e) => setModelsDirInput(e.target.value)}
+                      disabled={installingOllama || Boolean(pullingModel) || savingAiStorage}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={installingOllama || Boolean(pullingModel) || savingAiStorage}
+                      onClick={() => void handleBrowseAiFolder("models")}
+                    >
+                      Browse...
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={installingOllama || Boolean(pullingModel) || savingAiStorage}
+                      onClick={() => void handleSaveAiStorage()}
+                    >
+                      {savingAiStorage ? "Saving..." : "Save"}
+                    </button>
+                  </div>
+                </div>
+
+                {storageStatus && storageStatus.drives.length > 1 && (
+                  <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                    <span className="small-muted">Quick pick:</span>
+                    {storageStatus.drives.map((d) => (
+                      <button
+                        key={d.drive}
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={installingOllama || Boolean(pullingModel) || savingAiStorage}
+                        onClick={() => {
+                          if (!setupStatus?.ollama_installed) {
+                            setOllamaDirInput(`${d.suggested_path}\\ollama`);
+                          }
+                          setModelsDirInput(`${d.suggested_path}\\models`);
+                        }}
+                      >
+                        {d.drive} ({d.free_gb} GB free)
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Step 2: Recommended Models */}

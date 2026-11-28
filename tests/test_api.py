@@ -289,10 +289,15 @@ def test_api_install_ollama_stream_reports_progress(tmp_path: Path) -> None:
         {"phase": "done", "status": "Ollama installed and ready.", "percent": 100.0},
     ]
 
-    with patch("api.server.install_ollama_windows_stream", return_value=iter(fake_events)):
-        r = client.post("/api/setup/install-ollama-stream")
+    with patch("api.server.install_ollama_windows_stream", return_value=iter(fake_events)) as mock_inst:
+        r = client.post(
+            "/api/setup/install-ollama-stream",
+            json={"ollama_dir": str(tmp_path / "custom_ollama"), "models_dir": str(tmp_path / "custom_models")},
+        )
 
     assert r.status_code == 200
+    assert mock_inst.call_args.kwargs["install_dir"] == (tmp_path / "custom_ollama")
+    assert mock_inst.call_args.kwargs["models_dir"] == (tmp_path / "custom_models")
     events = [
         json.loads(line[5:].strip())
         for line in r.text.splitlines()
@@ -303,6 +308,15 @@ def test_api_install_ollama_stream_reports_progress(tmp_path: Path) -> None:
     assert "installing" in phases
     assert phases[-1] == "done"
     assert events[-1]["percent"] == 100.0
+
+    # AI storage endpoint validates & creates target folders cleanly
+    r_ai = client.post(
+        "/api/setup/ai-storage",
+        json={"ollama_dir": str(tmp_path / "ol_dir"), "models_dir": str(tmp_path / "mod_dir")},
+    )
+    assert r_ai.status_code == 200
+    assert (tmp_path / "ol_dir").is_dir()
+    assert (tmp_path / "mod_dir").is_dir()
 
 
 

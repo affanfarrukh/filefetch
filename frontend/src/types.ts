@@ -137,11 +137,16 @@ export interface PendingSetupPlan {
   install_ollama: boolean;
   models: string[];
   pending: boolean;
+  ollama_dir?: string | null;
+  ollama_models_dir?: string | null;
 }
 
 export interface SetupStatus {
   ollama_installed: boolean;
   ollama_executable: string | null;
+  ollama_install_dir?: string;
+  ollama_models_dir?: string;
+  ollama_models_free_gb?: number;
   ollama_running: boolean;
   ollama_error: string | null;
   installed_models: string[];

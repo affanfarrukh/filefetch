@@ -2,7 +2,7 @@
 ; Build with: powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
 
 #define MyAppName "FileFetch"
-#define MyAppVersion "1.2.1"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "FileFetch"
 
 [Setup]
@@ -28,6 +28,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=..\assets\app_icon.ico
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\assets\app_icon.ico
+ChangesEnvironment=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -54,10 +55,14 @@ Type: filesandordirs; Name: "{app}\api\__pycache__"
 [Code]
 var
   ModelPage: TInputOptionWizardPage;
+  StoragePage: TInputDirWizardPage;
   IdxOllama: Integer;
   IdxPhi3: Integer;
   IdxEmbed: Integer;
   IdxGemma4: Integer;
+  IdxDirIndex: Integer;
+  IdxDirOllama: Integer;
+  IdxDirModels: Integer;
 
 function IsOllamaAlreadyInstalled(): Boolean;
 begin
@@ -66,9 +71,19 @@ begin
     FileExists(ExpandConstant('{pf}\Ollama\ollama.exe'));
 end;
 
+function JsonEscape(const S: String): String;
+begin
+  Result := S;
+  StringChangeEx(Result, '\', '\\', True);
+  StringChangeEx(Result, '"', '\"', True);
+end;
+
 procedure InitializeWizard();
 var
   OllamaLabel: String;
+  DefaultIndexDir: String;
+  DefaultOllamaDir: String;
+  DefaultModelsDir: String;
 begin
   ModelPage := CreateInputOptionPage(
     wpSelectDir,
@@ -93,6 +108,29 @@ begin
   ModelPage.Values[IdxPhi3] := True;
   ModelPage.Values[IdxEmbed] := True;
   ModelPage.Values[IdxGemma4] := False;
+
+  StoragePage := CreateInputDirPage(
+    ModelPage.ID,
+    'Storage Locations (Optional)',
+    'Choose where to store your search index, Ollama runtime, and downloaded AI models.',
+    'Have a small C: drive? Pick folders on another fixed drive (for example, D:\FileFetchData) to keep multi-GB indexes, Ollama (~3-4 GB), and AI models (~2.5+ GB) off C:. Leave the defaults if C: has plenty of free space.',
+    False,
+    'FileFetchData'
+  );
+
+  IdxDirIndex := StoragePage.Add('Search Index folder (index.db):');
+  IdxDirOllama := StoragePage.Add('Ollama runtime install folder (used if installing Ollama):');
+  IdxDirModels := StoragePage.Add('Local AI models folder (OLLAMA_MODELS):');
+
+  DefaultIndexDir := ExpandConstant('{localappdata}\FileFetch');
+  DefaultOllamaDir := ExpandConstant('{localappdata}\Programs\Ollama');
+  DefaultModelsDir := ExpandConstant('{%USERPROFILE}\.ollama\models');
+  if GetEnv('OLLAMA_MODELS') <> '' then
+    DefaultModelsDir := GetEnv('OLLAMA_MODELS');
+
+  StoragePage.Values[IdxDirIndex] := DefaultIndexDir;
+  StoragePage.Values[IdxDirOllama] := DefaultOllamaDir;
+  StoragePage.Values[IdxDirModels] := DefaultModelsDir;
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
@@ -110,7 +148,7 @@ begin
     if IsOllamaAlreadyInstalled() then
       ModelsSummary := ModelsSummary + Space + 'Ollama runtime: Already installed (reuse)' + NewLine
     else
-      ModelsSummary := ModelsSummary + Space + 'Ollama runtime: Install automatically' + NewLine;
+      ModelsSummary := ModelsSummary + Space + 'Ollama runtime: Download on first launch -> ' + StoragePage.Values[IdxDirOllama] + NewLine;
   end
   else
     ModelsSummary := ModelsSummary + Space + 'Ollama runtime: Skip (Offline Search mode)' + NewLine;
@@ -124,6 +162,10 @@ begin
   if (not ModelPage.Values[IdxPhi3]) and (not ModelPage.Values[IdxEmbed]) and (not ModelPage.Values[IdxGemma4]) then
     ModelsSummary := ModelsSummary + Space + 'Models: None selected during setup (can add later in FileFetch)' + NewLine;
 
+  ModelsSummary := ModelsSummary + NewLine + 'Storage Locations:' + NewLine;
+  ModelsSummary := ModelsSummary + Space + 'Search Index: ' + StoragePage.Values[IdxDirIndex] + NewLine;
+  ModelsSummary := ModelsSummary + Space + 'AI Models (OLLAMA_MODELS): ' + StoragePage.Values[IdxDirModels] + NewLine;
+
   S := S + ModelsSummary + NewLine;
 
   if MemoTasksInfo <> '' then
@@ -132,18 +174,59 @@ begin
   Result := S;
 end;
 
-procedure WriteSetupPlanJson();
+procedure WriteSetupConfigFiles();
 var
   DataDir: String;
   PlanPath: String;
+  SettingsPath: String;
   ModelsJson: String;
   InstallOllamaStr: String;
   PendingStr: String;
   JsonBody: String;
+  SettingsBody: String;
+  IndexDir: String;
+  OllamaDir: String;
+  ModelsDir: String;
+  DefaultIndexDir: String;
+  DefaultOllamaDir: String;
+  DefaultModelsDir: String;
 begin
   DataDir := ExpandConstant('{localappdata}\FileFetch');
   ForceDirectories(DataDir);
   PlanPath := DataDir + '\setup_plan.json';
+  SettingsPath := DataDir + '\settings.json';
+
+  IndexDir := Trim(StoragePage.Values[IdxDirIndex]);
+  OllamaDir := Trim(StoragePage.Values[IdxDirOllama]);
+  ModelsDir := Trim(StoragePage.Values[IdxDirModels]);
+
+  DefaultIndexDir := ExpandConstant('{localappdata}\FileFetch');
+  DefaultOllamaDir := ExpandConstant('{localappdata}\Programs\Ollama');
+  DefaultModelsDir := ExpandConstant('{%USERPROFILE}\.ollama\models');
+
+  if IndexDir <> '' then
+    ForceDirectories(IndexDir);
+  if ModelsDir <> '' then
+    ForceDirectories(ModelsDir);
+
+  // Persist OLLAMA_MODELS user environment variable if customized
+  if (ModelsDir <> '') and (CompareText(ModelsDir, DefaultModelsDir) <> 0) then
+    RegWriteStringValue(HKEY_CURRENT_USER, 'Environment', 'OLLAMA_MODELS', ModelsDir);
+
+  // Only write settings.json if the user customized at least one storage folder
+  // (avoids overwriting an existing settings.json on simple upgrades when defaults are left untouched)
+  if (CompareText(IndexDir, DefaultIndexDir) <> 0) or
+     (CompareText(OllamaDir, DefaultOllamaDir) <> 0) or
+     (CompareText(ModelsDir, DefaultModelsDir) <> 0) then
+  begin
+    SettingsBody :=
+      '{' + #13#10 +
+      '  "index_dir": "' + JsonEscape(IndexDir) + '",' + #13#10 +
+      '  "ollama_dir": "' + JsonEscape(OllamaDir) + '",' + #13#10 +
+      '  "ollama_models_dir": "' + JsonEscape(ModelsDir) + '"' + #13#10 +
+      '}' + #13#10;
+    SaveStringToFile(SettingsPath, SettingsBody, False);
+  end;
 
   ModelsJson := '';
   if ModelPage.Values[IdxEmbed] then
@@ -175,6 +258,8 @@ begin
     '{' + #13#10 +
     '  "install_ollama": ' + InstallOllamaStr + ',' + #13#10 +
     '  "models": [' + ModelsJson + '],' + #13#10 +
+    '  "ollama_dir": "' + JsonEscape(OllamaDir) + '",' + #13#10 +
+    '  "ollama_models_dir": "' + JsonEscape(ModelsDir) + '",' + #13#10 +
     '  "pending": ' + PendingStr + #13#10 +
     '}' + #13#10;
 
@@ -185,6 +270,6 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    WriteSetupPlanJson();
+    WriteSetupConfigFiles();
   end;
 end;

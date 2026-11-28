@@ -43,7 +43,7 @@ A Windows-first, offline-capable local document search and question-answering de
   - Full-table spreadsheet calculation requests point to the relevant workbook/sheet without estimating partial totals.
 - **Incremental Refresh:** Adds new/modified files, removes deleted files, prevents duplicates on repeat refreshes, and purges stale passages if a changed file becomes unreadable.
 - **10 GB+ Large-Folder Scalability (v1.1):** Fast C++ PDFium extraction (`pypdfium2`), stat-first Refresh (`size + mtime_ns` skips unchanged files in milliseconds), background multi-core indexing with live progress bar and **Stop Indexing** / **Full Re-index** controls, and automatic **two-stage semantic reranking** for large workspaces (>5,000 passages) without upfront CPU embedding delays.
-- **Native Windows Desktop App & Installer:** Opens in a native Edge WebView2 window with window-owned Windows Explorer **Browse folder...** and **Open original** (`os.startfile`), plus an Inno Setup wizard (`FileFetch-Setup-1.2.1.exe`) with license agreement, LLM model selection (`phi3:mini`, `nomic-embed-text`, `gemma4:e2b`), desktop shortcut choice, and live first-launch download progress bar (skipping any models already installed).
+- **Native Windows Desktop App & Installer:** Opens in a native Edge WebView2 window with window-owned Windows Explorer **Browse folder...** and **Open original** (`os.startfile`), plus an Inno Setup wizard (`FileFetch-Setup-1.3.0.exe`) with license agreement, LLM model selection (`phi3:mini`, `nomic-embed-text`, `gemma4:e2b`), desktop shortcut choice, and live first-launch download progress bar (skipping any models already installed).
 
 ---
 
@@ -94,7 +94,7 @@ Open **Setup & Models** in the FileFetch sidebar to:
 
 ---
 
-## Building the Distributable Windows Installer (`FileFetch-Setup-1.2.1.exe`)
+## Building the Distributable Windows Installer (`FileFetch-Setup-1.3.0.exe`)
 
 1. Install **Inno Setup 6** once on your build machine:
 
@@ -108,7 +108,7 @@ Open **Setup & Models** in the FileFetch sidebar to:
    powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
    ```
 
-   This builds `frontend/dist`, bundles a self-contained **Windows Embeddable Python 3.12** runtime with `requirements-desktop.txt`, verifies all imports, and compiles **`dist\installer\FileFetch-Setup-1.2.1.exe`**.
+   This builds `frontend/dist`, bundles a self-contained **Windows Embeddable Python 3.12** runtime with `requirements-desktop.txt`, verifies all imports, and compiles **`dist\installer\FileFetch-Setup-1.3.0.exe`**.
 
 ---
 

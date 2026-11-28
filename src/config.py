@@ -106,43 +106,94 @@ def get_settings_path() -> Path:
     return get_default_app_data_dir() / "settings.json"
 
 
-def get_configured_index_dir() -> Path | None:
-    """Read custom index_dir from settings.json if configured and accessible."""
+def _read_settings_dict() -> dict[str, object]:
     import json
 
     settings_file = get_settings_path()
     if not settings_file.is_file():
-        return None
+        return {}
     try:
         raw = json.loads(settings_file.read_text(encoding="utf-8"))
-        val = str(raw.get("index_dir", "")).strip()
-        if not val:
-            return None
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_settings_dict(updates: dict[str, object]) -> dict[str, object]:
+    import json
+
+    settings_file = get_settings_path()
+    payload = _read_settings_dict()
+    for k, v in updates.items():
+        if v is None or v == "":
+            payload.pop(k, None)
+        else:
+            payload[k] = v
+    settings_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
+def _read_configured_dir(key: str, *, create: bool = True) -> Path | None:
+    raw = _read_settings_dict()
+    val = str(raw.get(key, "")).strip()
+    if not val:
+        return None
+    try:
         target = Path(val).expanduser().resolve()
-        target.mkdir(parents=True, exist_ok=True)
+        if create:
+            target.mkdir(parents=True, exist_ok=True)
         return target
     except Exception:
         return None
 
 
+def get_configured_index_dir() -> Path | None:
+    """Read custom index_dir from settings.json if configured and accessible."""
+    return _read_configured_dir("index_dir", create=True)
+
+
 def save_configured_index_dir(folder: Path) -> Path:
     """Persist a custom index storage folder in settings.json."""
-    import json
-
     resolved = Path(folder).expanduser().resolve()
     resolved.mkdir(parents=True, exist_ok=True)
-    settings_file = get_settings_path()
-    payload: dict[str, object] = {}
-    if settings_file.is_file():
-        try:
-            payload = json.loads(settings_file.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                payload = {}
-        except Exception:
-            payload = {}
-    payload["index_dir"] = str(resolved)
-    settings_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    _write_settings_dict({"index_dir": str(resolved)})
     return resolved
+
+
+def get_configured_ollama_dir() -> Path | None:
+    """Read custom Ollama installation folder from settings.json if set."""
+    return _read_configured_dir("ollama_dir", create=False)
+
+
+def save_configured_ollama_dir(folder: Path) -> Path:
+    """Persist custom Ollama installation folder in settings.json."""
+    resolved = Path(folder).expanduser().resolve()
+    _write_settings_dict({"ollama_dir": str(resolved)})
+    return resolved
+
+
+def get_configured_ollama_models_dir() -> Path | None:
+    """Read custom Ollama models folder (OLLAMA_MODELS) from settings.json if set."""
+    return _read_configured_dir("ollama_models_dir", create=False)
+
+
+def save_configured_ollama_models_dir(folder: Path) -> Path:
+    """Persist custom Ollama models folder (OLLAMA_MODELS) in settings.json."""
+    resolved = Path(folder).expanduser().resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    _write_settings_dict({"ollama_models_dir": str(resolved)})
+    return resolved
+
+
+def get_effective_ollama_models_dir() -> Path:
+    """Return the active Ollama models directory (settings.json > OLLAMA_MODELS env > default)."""
+    configured = get_configured_ollama_models_dir()
+    if configured is not None:
+        return configured
+    env_dir = os.environ.get("OLLAMA_MODELS", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / ".ollama" / "models").resolve()
 
 
 def get_data_dir() -> Path:

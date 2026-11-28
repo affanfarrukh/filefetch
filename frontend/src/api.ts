@@ -266,11 +266,16 @@ export async function installOllamaApi(): Promise<{
 }
 
 export async function installOllamaStreamApi(
-  onProgress: (event: PullProgressEvent) => void
+  onProgress: (event: PullProgressEvent) => void,
+  options?: { ollamaDir?: string; modelsDir?: string }
 ): Promise<void> {
   const resp = await fetch("/api/setup/install-ollama-stream", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ollama_dir: options?.ollamaDir || null,
+      models_dir: options?.modelsDir || null,
+    }),
   });
   if (!resp.ok || !resp.body) {
     const data = await resp.json().catch(() => ({}));
@@ -303,6 +308,16 @@ export async function installOllamaStreamApi(
       }
     }
   }
+}
+
+export async function updateAIStorageApi(params: {
+  ollama_dir?: string | null;
+  models_dir?: string | null;
+}): Promise<{ ok: boolean; message: string; ollama_install_dir: string; ollama_models_dir: string }> {
+  return jsonRequest("/api/setup/ai-storage", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
 }
 
 export async function pullModelStreamApi(
