@@ -12,8 +12,14 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $BuildDir = Join-Path $RepoRoot "build"
 $StageDir = Join-Path $BuildDir "stage"
+$BuildTmpDir = Join-Path $BuildDir "tmp"
 $PythonDir = Join-Path $StageDir "python"
 $DistInstallerDir = Join-Path $RepoRoot "dist\installer"
+
+# Keep pip/npm/Inno temp files on the build drive instead of filling C:\Temp
+New-Item -ItemType Directory -Force -Path $BuildTmpDir | Out-Null
+$env:TEMP = $BuildTmpDir
+$env:TMP = $BuildTmpDir
 
 Write-Host "=== 1. Building React frontend (frontend/dist) ===" -ForegroundColor Cyan
 Push-Location (Join-Path $RepoRoot "frontend")
@@ -70,7 +76,7 @@ if ($LASTEXITCODE -ne 0) { throw "Installing requirements-desktop.txt failed wit
 # Remove build-only pip/setuptools/wheel from staged runtime to shrink installer size
 & $EmbedPy -m pip uninstall -y setuptools wheel pip
 # Verify every runtime dependency imports cleanly inside the staged embedded Python
-& $EmbedPy -c "import fastapi, uvicorn, webview, pypdf, docx, openpyxl, requests; print('STAGED EMBEDDED PYTHON IMPORTS OK')"
+& $EmbedPy -c "import fastapi, uvicorn, webview, pypdf, pypdfium2, docx, pptx, openpyxl, xlrd, striprtf, olefile, requests; print('STAGED EMBEDDED PYTHON IMPORTS OK')"
 if ($LASTEXITCODE -ne 0) { throw "Staged embedded Python import verification failed!" }
 
 Write-Host "=== 5. Copying application files into stage ===" -ForegroundColor Cyan
@@ -118,6 +124,11 @@ if (-not $Iscc) {
     exit 0
 }
 
-& $Iscc (Join-Path $PSScriptRoot "FileFetch.iss")
+for ($attempt = 1; $attempt -le 3; $attempt++) {
+    & $Iscc (Join-Path $PSScriptRoot "FileFetch.iss")
+    if ($LASTEXITCODE -eq 0) { break }
+    Write-Warning "Inno Setup attempt $attempt failed (exit code $LASTEXITCODE); retrying after 2s..."
+    Start-Sleep -Seconds 2
+}
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
 Write-Host "Installer built successfully in: $DistInstallerDir" -ForegroundColor Green

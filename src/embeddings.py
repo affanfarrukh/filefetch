@@ -112,10 +112,12 @@ def semantic_search_passages(
     if not model:
         return {}, None
 
-    # Lazily embed any newly indexed passages if embeddings exist or can be generated
+    # Only compute missing embeddings lazily for tiny workspaces (<= 200 passages) so a query
+    # never stalls for minutes embedding thousands of spreadsheet passages synchronously on CPU.
     stored = db.get_workspace_embeddings(workspace_id, model)
     if not stored:
-        if db.get_passage_count(workspace_id) > 0:
+        p_count = db.get_passage_count(workspace_id)
+        if 0 < p_count <= 200:
             index_workspace_embeddings(db, workspace_id, ollama_client, embed_model=model)
             stored = db.get_workspace_embeddings(workspace_id, model)
     if not stored:
@@ -142,3 +144,57 @@ def semantic_search_passages(
     scored.sort(key=lambda pair: -pair[0])
     top_map = {pid: sim for sim, pid in scored[:limit]}
     return top_map, model
+
+
+def rerank_candidates_semantically(
+    query: str,
+    candidates: list[dict[str, Any]],
+    ollama_client: Any,
+    *,
+    embed_model: str | None = None,
+    min_similarity: float = SEMANTIC_MIN_SIMILARITY,
+) -> tuple[dict[int, float], str | None]:
+    """Two-stage semantic reranking for large workspaces (>5,000 passages).
+
+    Embeds only the query + top FTS5 candidate passages in a single fast local batch
+    call (~0.3-0.5s), requiring zero upfront corpus embedding time or vector RAM.
+    """
+    if ollama_client is None or not query.strip() or not candidates:
+        return {}, None
+
+    detect_fn = getattr(ollama_client, "detect_embedding_model", None)
+    embed_fn = getattr(ollama_client, "embed_texts", None)
+    if embed_fn is None:
+        return {}, None
+
+    model = (embed_model or "").strip() or (detect_fn() if detect_fn else None)
+    if not model:
+        return {}, None
+
+    texts = [query.strip()] + [
+        f"File: {c['filename']} | {c['location']}\n{c['content'][:700]}"
+        for c in candidates
+    ]
+    try:
+        vectors = embed_fn(model, texts)
+    except Exception:
+        return {}, None
+
+    if len(vectors) != len(texts) or not vectors[0]:
+        return {}, None
+
+    q_dim, q_blob = pack_normalized_vector(vectors[0])
+    q_arr = unpack_vector(q_blob)
+
+    scores: dict[int, float] = {}
+    for cand, vec in zip(candidates, vectors[1:]):
+        if not vec:
+            continue
+        c_dim, c_blob = pack_normalized_vector(vec)
+        if c_dim != q_dim:
+            continue
+        sim = dot_product(q_arr, unpack_vector(c_blob))
+        if sim >= min_similarity:
+            scores[int(cand["passage_id"])] = sim
+
+    return scores, model

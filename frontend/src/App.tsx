@@ -1,26 +1,33 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  cancelRefreshAsyncApi,
   clearSetupPlanApi,
-  createWorkspace,
-  deleteWorkspaceApi,
+  createWorkspaceAsync,
+  deleteWorkspaceStreamApi,
+  fetchIndexStatusApi,
   fetchSetupStatus,
+  fetchStorageStatusApi,
   fetchWorkspaceFiles,
   fetchWorkspaces,
   installOllamaApi,
+  moveStorageApi,
   openOriginalFileApi,
   pickFolderNative,
   pullModelStreamApi,
-  refreshWorkspaceApi,
   runQueryStreamApi,
   startOllamaApi,
+  startRefreshAsyncApi,
 } from "./api";
 import type {
   AnswerResponse,
+  DeleteProgressEvent,
   IndexedFileItem,
+  IndexJobStatus,
   PullProgressEvent,
   RefreshSummary,
   SearchResultItem,
   SetupStatus,
+  StorageStatus,
   WorkspaceItem,
 } from "./types";
 
@@ -128,8 +135,12 @@ export default function App() {
 
   // Indexing & files state
   const [refreshing, setRefreshing] = useState(false);
+  const [indexJob, setIndexJob] = useState<IndexJobStatus | null>(null);
   const [lastRefreshSummary, setLastRefreshSummary] = useState<RefreshSummary | null>(null);
   const [showFilesModal, setShowFilesModal] = useState(false);
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deletingWs, setDeletingWs] = useState(false);
+  const [deleteProgress, setDeleteProgress] = useState<DeleteProgressEvent | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<IndexedFileItem[]>([]);
   const [fileFilter, setFileFilter] = useState("");
   const [loadingFiles, setLoadingFiles] = useState(false);
@@ -140,6 +151,7 @@ export default function App() {
   const [queryText, setQueryText] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
   const [querying, setQuerying] = useState(false);
+  const [queryElapsedSec, setQueryElapsedSec] = useState(0);
   const [streamingText, setStreamingText] = useState("");
   const [streamingStatus, setStreamingStatus] = useState<string | null>(null);
   const [streamingSources, setStreamingSources] = useState<SearchResultItem[]>([]);
@@ -161,6 +173,14 @@ export default function App() {
   const [customPullName, setCustomPullName] = useState("");
   const [setupFeedback, setSetupFeedback] = useState<string | null>(null);
   const autoPlanRanRef = useRef(false);
+
+  // Index storage location state
+  const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
+  const [showStorageModal, setShowStorageModal] = useState(false);
+  const [targetStorageDir, setTargetStorageDir] = useState("");
+  const [moveExistingIndex, setMoveExistingIndex] = useState(true);
+  const [movingStorage, setMovingStorage] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
   const queryInputRef = useRef<HTMLInputElement>(null);
@@ -277,10 +297,33 @@ export default function App() {
     }
   }, [runPendingSetupPlan, setupDismissed]);
 
+  const loadStorage = useCallback(async () => {
+    try {
+      const st = await fetchStorageStatusApi();
+      setStorageStatus(st);
+    } catch {
+      // Backend still initializing
+    }
+  }, []);
+
   useEffect(() => {
     void loadWorkspaces();
     void loadSetup(true);
-  }, [loadWorkspaces, loadSetup]);
+    void loadStorage();
+  }, [loadWorkspaces, loadSetup, loadStorage]);
+
+  // Elapsed seconds ticker while Ask/Search is running
+  useEffect(() => {
+    if (!querying) {
+      setQueryElapsedSec(0);
+      return;
+    }
+    setQueryElapsedSec(0);
+    const id = window.setInterval(() => {
+      setQueryElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [querying]);
 
   // Ctrl+K focuses the question/search box
   useEffect(() => {
@@ -306,7 +349,55 @@ export default function App() {
     setResult(null);
     setQueryError(null);
     setLastRefreshSummary(null);
+    setIndexJob(null);
   };
+
+  // Poll live background indexing status whenever active workspace has a running job
+  useEffect(() => {
+    if (!activeWsId) return;
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const poll = async () => {
+      try {
+        const resp = await fetchIndexStatusApi(activeWsId);
+        if (cancelled) return;
+        setIndexJob(resp.job);
+        setWorkspaces((prev) =>
+          prev.map((w) => (w.id === resp.workspace.id ? resp.workspace : w))
+        );
+        if (resp.job.running) {
+          setRefreshing(true);
+          timerId = window.setTimeout(() => void poll(), 500);
+        } else {
+          setRefreshing((wasRunning) => {
+            if (wasRunning) {
+              if (resp.job.summary) {
+                setLastRefreshSummary(resp.job.summary);
+                const s = resp.job.summary;
+                showToast(
+                  s.cancelled
+                    ? `Indexing stopped (${s.scanned} scanned, ${s.indexed} indexed so far).`
+                    : `Indexing complete: ${s.indexed} indexed, ${s.unchanged} unchanged, ${s.removed} removed.`
+                );
+              } else if (resp.job.error) {
+                showToast(`Indexing error: ${resp.job.error}`);
+              }
+            }
+            return false;
+          });
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [activeWsId, refreshing, showToast]);
 
   const handleBrowseFolder = async () => {
     setWsFormError(null);
@@ -337,14 +428,15 @@ export default function App() {
     }
     setCreatingWs(true);
     try {
-      const resp = await createWorkspace(newWsName.trim(), newWsPath.trim());
-      setLastRefreshSummary(resp.refresh_summary);
+      const resp = await createWorkspaceAsync(newWsName.trim(), newWsPath.trim());
       setNewWsName("");
       setNewWsPath("");
       setShowAddWs(false);
       setResult(null);
+      setIndexJob(resp.job);
+      setRefreshing(true);
       await loadWorkspaces(resp.workspace.id);
-      showToast(`Indexed "${resp.workspace.name}" (${resp.workspace.counts.indexed} file(s)).`);
+      showToast(`Started background indexing for "${resp.workspace.name}"...`);
     } catch (err) {
       setWsFormError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -352,39 +444,107 @@ export default function App() {
     }
   };
 
-  const handleRefresh = async () => {
+  const handleRefresh = async (forceFull = false) => {
     if (!activeWorkspace) return;
     setRefreshing(true);
     try {
-      const resp = await refreshWorkspaceApi(activeWorkspace.id);
-      setLastRefreshSummary(resp.refresh_summary);
-      setWorkspaceFiles(resp.files);
-      setResult(null);
-      await loadWorkspaces(activeWorkspace.id);
-      showToast(
-        `Refresh complete: ${resp.refresh_summary.indexed} indexed, ${resp.refresh_summary.unchanged} unchanged, ${resp.refresh_summary.removed} removed.`
-      );
+      const resp = await startRefreshAsyncApi(activeWorkspace.id, forceFull);
+      setIndexJob(resp.job);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Refresh failed.");
-    } finally {
       setRefreshing(false);
+      showToast(err instanceof Error ? err.message : "Refresh failed.");
     }
   };
 
-  const handleDeleteWorkspace = async () => {
+  const handleCancelRefresh = async () => {
     if (!activeWorkspace) return;
-    const confirmed = window.confirm(
-      `Remove "${activeWorkspace.name}" from the search index?\n\nYour original files on disk will NOT be modified or deleted.`
-    );
-    if (!confirmed) return;
     try {
-      await deleteWorkspaceApi(activeWorkspace.id);
+      const resp = await cancelRefreshAsyncApi(activeWorkspace.id);
+      setIndexJob(resp.job);
+      showToast("Stopping indexing safely after current file...");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not cancel indexing.");
+    }
+  };
+
+  const handleConfirmDeleteWorkspace = async () => {
+    if (!activeWorkspace) return;
+    setDeletingWs(true);
+    setDeleteProgress({
+      phase: "preparing",
+      deleted_passages: 0,
+      total_passages: activeWorkspace.counts.total_passages,
+      percent: 5,
+      message: "Preparing workspace removal...",
+    });
+    try {
+      const removedName = activeWorkspace.name;
+      await deleteWorkspaceStreamApi(activeWorkspace.id, (ev) => {
+        setDeleteProgress(ev);
+      });
+      setShowDeleteModal(false);
+      setDeleteProgress(null);
       setResult(null);
       setLastRefreshSummary(null);
+      setIndexJob(null);
       await loadWorkspaces();
-      showToast(`Removed workspace "${activeWorkspace.name}" from index.`);
+      await loadStorage();
+      showToast(`Removed workspace "${removedName}" from index.`);
     } catch (err) {
+      setDeleteProgress(null);
       showToast(err instanceof Error ? err.message : "Delete failed.");
+    } finally {
+      setDeletingWs(false);
+    }
+  };
+
+  const handleOpenStorageModal = async () => {
+    setStorageError(null);
+    setShowStorageModal(true);
+    try {
+      const st = await fetchStorageStatusApi();
+      setStorageStatus(st);
+      setTargetStorageDir(st.index_dir);
+    } catch (err) {
+      setStorageError(err instanceof Error ? err.message : "Could not load storage status.");
+    }
+  };
+
+  const handleBrowseStorageFolder = async () => {
+    setStorageError(null);
+    try {
+      const { folderPath, error } = await pickFolderNative(targetStorageDir || undefined);
+      if (error) {
+        setStorageError(error);
+        return;
+      }
+      if (folderPath) {
+        setTargetStorageDir(folderPath);
+      }
+    } catch (err) {
+      setStorageError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleMoveStorage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStorageError(null);
+    const cleaned = targetStorageDir.trim();
+    if (!cleaned) {
+      setStorageError("Please select or enter a destination folder.");
+      return;
+    }
+    setMovingStorage(true);
+    try {
+      const resp = await moveStorageApi(cleaned, moveExistingIndex);
+      setStorageStatus(resp.storage);
+      setShowStorageModal(false);
+      await loadWorkspaces();
+      showToast(resp.message);
+    } catch (err) {
+      setStorageError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMovingStorage(false);
     }
   };
 
@@ -410,7 +570,9 @@ export default function App() {
     setQueryError(null);
     setResult(null);
     setStreamingText("");
-    setStreamingStatus(mode === "ask" ? "Retrieving evidence..." : "Searching...");
+    setStreamingStatus(
+      `Searching ${activeWorkspace.counts.indexed.toLocaleString()} indexed file(s) in "${activeWorkspace.name}"...`
+    );
     setStreamingSources([]);
     setStreamingHybrid(false);
     setSubmittedQuery(q);
@@ -428,7 +590,16 @@ export default function App() {
           if (ev.type === "sources" && ev.results) {
             setStreamingSources(ev.results);
             setStreamingHybrid(Boolean(ev.hybrid_used));
-            setStreamingStatus("Generating cited answer...");
+            const uniqueFiles = Array.from(new Set(ev.results.map((r) => r.filename)));
+            const filePreview =
+              uniqueFiles.length > 2
+                ? `${uniqueFiles[0]}, ${uniqueFiles[1]} +${uniqueFiles.length - 2} more`
+                : uniqueFiles.join(", ");
+            setStreamingStatus(
+              filePreview
+                ? `Found ${ev.results.length} matching excerpt(s) in ${filePreview}...`
+                : `Found ${ev.results.length} matching source(s)...`
+            );
           } else if (ev.type === "token" && ev.text) {
             setStreamingText((prev) => prev + ev.text);
           } else if (ev.type === "status" && ev.message) {
@@ -595,24 +766,70 @@ export default function App() {
               </div>
 
               <div className="row">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  style={{ flex: 1 }}
-                  onClick={handleRefresh}
-                  disabled={refreshing}
-                >
-                  {refreshing ? "Indexing..." : "Refresh"}
-                </button>
+                {refreshing ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    style={{ flex: 1 }}
+                    onClick={() => void handleCancelRefresh()}
+                  >
+                    Stop Indexing
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ flex: 1 }}
+                    onClick={() => void handleRefresh(false)}
+                  >
+                    Refresh
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-danger"
-                  onClick={handleDeleteWorkspace}
+                  onClick={() => {
+                    setDeleteProgress(null);
+                    setShowDeleteModal(true);
+                  }}
+                  disabled={refreshing || deletingWs}
                   title="Remove workspace from index (never touches original files)"
                 >
                   Remove
                 </button>
               </div>
+
+              {refreshing && indexJob && indexJob.workspace_id === activeWorkspace.id && (
+                <div className="alert alert-info" style={{ padding: "8px 10px", fontSize: "0.78rem" }}>
+                  <div className="row-between">
+                    <strong>
+                      {indexJob.phase === "embedding"
+                        ? "Embedding passages..."
+                        : indexJob.phase === "scanning"
+                        ? "Scanning folder..."
+                        : indexJob.phase === "cancelling"
+                        ? "Stopping..."
+                        : `Indexing ${indexJob.scanned} / ${indexJob.total_files}`}
+                    </strong>
+                    <span>{Math.round(indexJob.percent)}%</span>
+                  </div>
+                  <div className="progress-bar-track">
+                    <div
+                      className="progress-bar-fill"
+                      style={{ width: `${Math.max(5, indexJob.percent)}%` }}
+                    />
+                  </div>
+                  {indexJob.current_file && (
+                    <div
+                      className="small-muted"
+                      style={{ marginTop: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                      title={indexJob.current_file}
+                    >
+                      {indexJob.current_file}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="pill-strip">
                 <span className="pill pill-ok">Indexed: {activeWorkspace.counts.indexed}</span>
@@ -639,9 +856,20 @@ export default function App() {
                 </div>
               )}
 
-              <button type="button" className="btn btn-sm" onClick={handleOpenFilesModal}>
-                View file statuses ({activeWorkspace.counts.total_files})
-              </button>
+              <div className="row">
+                <button type="button" className="btn btn-sm" style={{ flex: 1 }} onClick={handleOpenFilesModal}>
+                  Files ({activeWorkspace.counts.total_files})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={refreshing}
+                  onClick={() => void handleRefresh(true)}
+                  title="Re-hash and re-extract every file in this workspace"
+                >
+                  Full Re-index
+                </button>
+              </div>
             </>
           ) : (
             <div className="small-muted">No workspace added yet. Select a folder below to begin.</div>
@@ -794,6 +1022,44 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        {/* Index Storage Location Card */}
+        {storageStatus && (
+          <div className="section-card">
+            <div className="section-header">
+              <span className="section-title">Index Storage</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={refreshing || deletingWs || movingStorage}
+                onClick={() => void handleOpenStorageModal()}
+              >
+                Change
+              </button>
+            </div>
+            <div className="path-box" title={storageStatus.index_dir}>
+              {storageStatus.index_dir}
+            </div>
+            <div className="row-between">
+              <span className="small-muted">
+                Index: {storageStatus.db_size_mb >= 1024
+                  ? `${(storageStatus.db_size_mb / 1024).toFixed(2)} GB`
+                  : `${storageStatus.db_size_mb.toFixed(1)} MB`}
+              </span>
+              <span
+                className={`pill ${storageStatus.low_disk_space ? "pill-warn" : "pill-muted"}`}
+                title="Free space on the drive storing index.db"
+              >
+                {storageStatus.free_space_gb} GB free
+              </span>
+            </div>
+            {storageStatus.low_disk_space && (
+              <div className="alert alert-warn" style={{ padding: "6px 8px", fontSize: "0.75rem" }}>
+                Low disk space on this drive. Click <strong>Change</strong> to move your index to another drive (e.g., D:).
+              </div>
+            )}
+          </div>
+        )}
       </aside>
 
       {/* ---------------- MAIN VIEW ---------------- */}
@@ -803,7 +1069,8 @@ export default function App() {
             <div className="empty-card">
               <h2>FileFetch</h2>
               <p style={{ color: "var(--text-muted)", marginTop: 0 }}>
-                Index a folder of PDF, Word, Excel, CSV, TXT, and Markdown files on your Windows PC,
+                Index a folder of PDF, Word (DOCX/DOC), PowerPoint (PPTX/PPT), Excel (XLSX/XLS), OpenDocument (ODT/ODS/ODP),
+                CSV/TSV, HTML, XML, RTF, Email (EML), and plain-text/config files on your Windows PC,
                 ask questions in plain English, verify cited excerpts, and open original files with one click.
               </p>
               <ol>
@@ -873,10 +1140,27 @@ export default function App() {
                 </div>
               )}
 
-              {activeWorkspace.counts.total_files === 0 && (
+              {refreshing && indexJob && indexJob.workspace_id === activeWorkspace.id && (
+                <div className="alert alert-info row-between">
+                  <span>
+                    <strong>Indexing in progress ({Math.round(indexJob.percent)}%)</strong> —{" "}
+                    {indexJob.scanned} of {indexJob.total_files} file(s) processed. You can already
+                    search indexed files, though results may be incomplete until finished.
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleCancelRefresh()}
+                  >
+                    Stop
+                  </button>
+                </div>
+              )}
+
+              {!refreshing && activeWorkspace.counts.total_files === 0 && (
                 <div className="alert alert-info">
-                  This folder is empty. Add supported documents (PDF, DOCX, XLSX, CSV, TXT, Markdown)
-                  and click <strong>Refresh</strong>.
+                  This folder is empty. Add supported documents (PDF, DOCX/DOC, PPTX/PPT, XLSX/XLS, ODT/ODS/ODP,
+                  CSV/TSV, HTML, XML, RTF, EML, TXT/Markdown/JSON/YAML/LOG) and click <strong>Refresh</strong>.
                 </div>
               )}
 
@@ -929,13 +1213,27 @@ export default function App() {
 
               {queryError && <div className="alert alert-err">{queryError}</div>}
 
+              {/* Live One-Line Working Status Indicator (shown immediately while waiting) */}
+              {querying && (
+                <div className="alert alert-info row-between" style={{ padding: "8px 12px" }}>
+                  <span>
+                    <strong>Working:</strong>{" "}
+                    {streamingStatus ||
+                      (mode === "ask"
+                        ? "Searching indexed files for matching passages..."
+                        : "Searching indexed files...")}
+                  </span>
+                  <span className="small-muted" style={{ fontVariantNumeric: "tabular-nums" }}>
+                    {queryElapsedSec}s
+                  </span>
+                </div>
+              )}
+
               {/* Live Streaming Answer Draft */}
-              {querying && mode === "ask" && (streamingText || streamingSources.length > 0) && (
+              {querying && mode === "ask" && streamingText && (
                 <div className="answer-card">
                   <div className="answer-card-header">
-                    <span className="answer-card-title">
-                      {streamingStatus || "Generating answer..."}
-                    </span>
+                    <span className="answer-card-title">Drafting Answer</span>
                     <span className="small-muted">
                       {streamingHybrid ? "Hybrid Search (FTS5 + Embeddings)" : "Keyword Search (FTS5)"} · verifying citations on completion
                     </span>
@@ -1015,7 +1313,11 @@ export default function App() {
                         : `Ranked Passages (${displaySources.length})`}
                     </h3>
                     <span className="small-muted">
-                      {isHybrid ? "Ranked by Hybrid FTS5 + Embeddings" : "Ranked by SQLite FTS5"}
+                      {result?.hybrid_mode === "rerank"
+                        ? "Ranked by FTS5 + Two-Stage Semantic Reranking"
+                        : isHybrid
+                        ? "Ranked by Hybrid FTS5 + Embeddings"
+                        : "Ranked by SQLite FTS5"}
                     </span>
                   </div>
                   <div className="source-list">
@@ -1073,6 +1375,78 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {/* ---------------- REMOVE WORKSPACE CONFIRMATION MODAL ---------------- */}
+      {showDeleteModal && activeWorkspace && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!deletingWs) setShowDeleteModal(false);
+          }}
+        >
+          <div className="modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>Remove Workspace</h3>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={deletingWs}
+                onClick={() => setShowDeleteModal(false)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="modal-body">
+              <p style={{ margin: 0 }}>
+                Remove <strong>{activeWorkspace.name}</strong> from FileFetch&apos;s search index?
+              </p>
+              <div className="alert alert-info" style={{ margin: 0 }}>
+                Your original files in <code>{activeWorkspace.folder_path}</code> will{" "}
+                <strong>never</strong> be modified or deleted. Removing large workspaces may take a
+                few seconds while disk space is reclaimed.
+              </div>
+              {deletingWs && deleteProgress && (
+                <div className="alert alert-info" style={{ margin: 0 }}>
+                  <div className="row-between">
+                    <strong>{deleteProgress.message}</strong>
+                    <span>{Math.round(deleteProgress.percent)}%</span>
+                  </div>
+                  <div className="progress-bar-track">
+                    <div
+                      className="progress-bar-fill"
+                      style={{ width: `${Math.max(5, deleteProgress.percent)}%` }}
+                    />
+                  </div>
+                  {deleteProgress.total_passages > 0 && (
+                    <div className="small-muted" style={{ marginTop: 4 }}>
+                      {deleteProgress.deleted_passages.toLocaleString()} /{" "}
+                      {deleteProgress.total_passages.toLocaleString()} indexed passages processed
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                disabled={deletingWs}
+                onClick={() => setShowDeleteModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={deletingWs}
+                onClick={() => void handleConfirmDeleteWorkspace()}
+              >
+                {deletingWs ? "Removing & reclaiming space..." : "Remove from Index"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ---------------- FILE STATUSES MODAL ---------------- */}
       {showFilesModal && activeWorkspace && (
@@ -1330,6 +1704,127 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* ---------------- INDEX STORAGE LOCATION MODAL ---------------- */}
+      {showStorageModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!movingStorage) setShowStorageModal(false);
+          }}
+        >
+          <form
+            className="modal"
+            style={{ maxWidth: 520 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleMoveStorage}
+          >
+            <div className="modal-header">
+              <h3>Index Storage Location</h3>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={movingStorage}
+                onClick={() => setShowStorageModal(false)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="small-muted">
+                Choose where FileFetch stores its local search index (<code>index.db</code>).
+                Moving it to a drive with more free space (such as <code>D:\FileFetchData</code>)
+                keeps <code>C:</code> free while leaving your original document folders untouched.
+              </div>
+
+              {storageStatus && (
+                <div className="alert alert-info" style={{ margin: 0 }}>
+                  <div>
+                    <strong>Current location:</strong> <code>{storageStatus.index_dir}</code>
+                  </div>
+                  <div className="small-muted" style={{ marginTop: 4 }}>
+                    Index size:{" "}
+                    {storageStatus.db_size_mb >= 1024
+                      ? `${(storageStatus.db_size_mb / 1024).toFixed(2)} GB`
+                      : `${storageStatus.db_size_mb.toFixed(1)} MB`}{" "}
+                    · Drive free space: <strong>{storageStatus.free_space_gb} GB</strong> of{" "}
+                    {storageStatus.total_space_gb} GB
+                  </div>
+                </div>
+              )}
+
+              {storageStatus && storageStatus.drives.length > 0 && (
+                <div>
+                  <div className="field-label">Quick-select drive</div>
+                  <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                    {storageStatus.drives.map((d) => (
+                      <button
+                        key={d.drive}
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={movingStorage}
+                        onClick={() => setTargetStorageDir(d.suggested_path)}
+                        title={`Use ${d.suggested_path}`}
+                      >
+                        {d.drive} ({d.free_gb} GB free)
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="field-label" htmlFor="storage-dir-input">
+                  Destination folder (fixed internal drive recommended)
+                </label>
+                <div className="row">
+                  <input
+                    id="storage-dir-input"
+                    className="input"
+                    placeholder="e.g., D:\FileFetchData"
+                    value={targetStorageDir}
+                    onChange={(e) => setTargetStorageDir(e.target.value)}
+                    disabled={movingStorage}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleBrowseStorageFolder()}
+                    disabled={movingStorage}
+                  >
+                    Browse...
+                  </button>
+                </div>
+              </div>
+
+              <label className="row" style={{ gap: 8, cursor: "pointer", fontSize: "0.85rem" }}>
+                <input
+                  type="checkbox"
+                  checked={moveExistingIndex}
+                  onChange={(e) => setMoveExistingIndex(e.target.checked)}
+                  disabled={movingStorage}
+                />
+                <span>Move existing workspaces to the new folder and free space on the old drive</span>
+              </label>
+
+              {storageError && <div className="alert alert-err">{storageError}</div>}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                disabled={movingStorage}
+                onClick={() => setShowStorageModal(false)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={movingStorage}>
+                {movingStorage ? "Moving index..." : "Save & Move Index"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

@@ -56,6 +56,7 @@ class RefreshSummary:
     needs_ocr: int = 0
     failed: int = 0
     removed: int = 0
+    cancelled: bool = False
     errors: list[str] = field(default_factory=list)
 
 
@@ -85,4 +86,5 @@ class AnswerResult:
     results: list[SearchResult] = field(default_factory=list)
     notice: str | None = None
     hybrid_used: bool = False
+    hybrid_mode: str = "fts5"  # "full", "rerank", or "fts5"
     embedding_model: str | None = None

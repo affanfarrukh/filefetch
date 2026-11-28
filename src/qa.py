@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import queue
 import re
+import threading
 from dataclasses import asdict
 from typing import Any, Iterator
 
-from src.config import DEFAULT_TOP_K, UNVERIFIABLE_MESSAGE
+from src.config import DEFAULT_TOP_K, FULL_EMBEDDING_PASSAGE_LIMIT, UNVERIFIABLE_MESSAGE
 from src.database import IndexDatabase
 from src.models import AnswerResult, SearchResult
 from src.ollama_client import LLMClient
@@ -24,8 +26,10 @@ MANDATORY RULES:
 6. NO FULL-TABLE CALCULATIONS: Only report numbers already explicitly stated in the excerpts. Never sum, average, or estimate totals across table rows. If a calculation over an entire spreadsheet or table is needed, state that full-table calculations are outside this MVP and cite the relevant workbook/sheet.
 7. Keep answers concise, clear, and direct (2 to 5 sentences)."""
 
-MAX_LLM_PASSAGES = 8
-MAX_LLM_EVIDENCE_CHARS = 7000
+MAX_LLM_PASSAGES = 5
+MAX_LLM_EVIDENCE_CHARS = 3800
+MAX_SINGLE_PASSAGE_LLM_CHARS = 1100
+_TABULAR_EXTENSIONS = frozenset({".xlsx", ".xls", ".csv", ".tsv", ".ods"})
 
 _AGGREGATION_VERB_RE = re.compile(
     r"\b(sum|total|add\s+up|calculate|compute|average|avg|mean|median|grand\s+total|combined\s+total|aggregate)\b",
@@ -118,7 +122,7 @@ def _detect_full_table_calculation(
         return False, None, results
 
     # Identify relevant tabular files from retrieved results or query token overlap
-    tabular_results = [r for r in results if r.extension in {".xlsx", ".csv"}]
+    tabular_results = [r for r in results if r.extension in _TABULAR_EXTENSIONS]
     parsed = parse_query(question)
     q_tokens = {t.lower() for t in parsed.content_tokens}
 
@@ -196,8 +200,9 @@ def _select_passages_for_llm(results: list[SearchResult]) -> list[SearchResult]:
     selected: list[SearchResult] = []
     total_chars = 0
     for r in results[:MAX_LLM_PASSAGES]:
-        snippet_len = len(r.content) + len(r.filename) + len(r.location) + 60
-        if selected and len(selected) >= 4 and total_chars + snippet_len > MAX_LLM_EVIDENCE_CHARS:
+        capped_len = min(len(r.content), MAX_SINGLE_PASSAGE_LLM_CHARS)
+        snippet_len = capped_len + len(r.filename) + len(r.location) + 60
+        if selected and len(selected) >= 3 and total_chars + snippet_len > MAX_LLM_EVIDENCE_CHARS:
             break
         selected.append(r)
         total_chars += snippet_len
@@ -208,10 +213,13 @@ def build_user_prompt(question: str, results: list[SearchResult]) -> str:
     """Wrap retrieved passages inside explicit untrusted-evidence delimiters."""
     evidence_blocks: list[str] = []
     for r in results:
+        body = r.content
+        if len(body) > MAX_SINGLE_PASSAGE_LLM_CHARS:
+            body = body[:MAX_SINGLE_PASSAGE_LLM_CHARS].rstrip() + "\n... [excerpt truncated for speed]"
         evidence_blocks.append(
             f"[{r.source_id}] File: {r.filename} | Location: {r.location}\n"
             f'<passage id="{r.source_id}">\n'
-            f"{r.content}\n"
+            f"{body}\n"
             f"</passage>"
         )
     evidence_text = "\n\n".join(evidence_blocks)
@@ -228,6 +236,19 @@ def build_user_prompt(question: str, results: list[SearchResult]) -> str:
         f"- If sources disagree, report each value with its own [S#] citation.\n"
         f"- If the excerpts do not answer the question, reply with EXACTLY: {UNVERIFIABLE_MESSAGE}"
     )
+
+
+def _resolve_hybrid_mode(
+    db: IndexDatabase, workspace_id: int, embed_model: str | None
+) -> tuple[bool, str]:
+    if not embed_model:
+        return False, "fts5"
+    p_count = db.get_passage_count(workspace_id)
+    if p_count > FULL_EMBEDDING_PASSAGE_LIMIT:
+        return True, "rerank"
+    if db.get_embedding_count(workspace_id, embed_model) > 0:
+        return True, "full"
+    return False, "fts5"
 
 
 def answer_question(
@@ -281,7 +302,7 @@ def answer_question(
         ollama_client=ollama_client if embed_model else None,
         embed_model=embed_model,
     )
-    hybrid_used = bool(embed_model and db.get_embedding_count(workspace_id, embed_model) > 0)
+    hybrid_used, hybrid_mode = _resolve_hybrid_mode(db, workspace_id, embed_model)
 
     if not is_ask:
         return AnswerResult(
@@ -292,6 +313,7 @@ def answer_question(
             results=results,
             notice=None if results else "No matching passages found in the active workspace.",
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
 
@@ -305,10 +327,11 @@ def answer_question(
             status="calculation_outside_mvp",
             answer=calc_msg,
             citations_valid=True,
-            cited_source_ids=[r.source_id for r in calc_results if r.extension in {".xlsx", ".csv"}][:2],
+            cited_source_ids=[r.source_id for r in calc_results if r.extension in _TABULAR_EXTENSIONS][:2],
             results=calc_results,
             notice="Full-table calculations are outside this MVP.",
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
 
@@ -321,6 +344,7 @@ def answer_question(
             results=[],
             notice="No matching passages were found in the active workspace.",
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
 
@@ -337,6 +361,7 @@ def answer_question(
                 "Showing ranked source excerpts below so you can verify the answer directly."
             ),
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
 
@@ -355,6 +380,7 @@ def answer_question(
             results=results,
             notice=f"Local model request failed ({exc}). Showing verified source excerpts below.",
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
 
@@ -395,6 +421,7 @@ def answer_question(
                 "Review the retrieved source excerpts below."
             ),
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
 
@@ -408,6 +435,7 @@ def answer_question(
             results=results,
             notice=None,
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
 
@@ -420,8 +448,43 @@ def answer_question(
         results=results,
         notice=None,
         hybrid_used=hybrid_used,
+        hybrid_mode=hybrid_mode,
         embedding_model=embed_model if hybrid_used else None,
     )
+
+
+def _summarize_unique_files(passages: list[SearchResult], max_names: int = 2) -> str:
+    names: list[str] = []
+    for p in passages:
+        fn = (p.filename or "").strip()
+        if fn and fn not in names:
+            names.append(fn)
+    if not names:
+        return "indexed files"
+    if len(names) <= max_names:
+        return ", ".join(names)
+    return f"{', '.join(names[:max_names])} +{len(names) - max_names} more"
+
+
+def _summarize_passage_targets(passages: list[SearchResult]) -> str:
+    if not passages:
+        return "matching excerpts"
+    unique_files: list[str] = []
+    for p in passages:
+        fn = (p.filename or "").strip()
+        if fn and fn not in unique_files:
+            unique_files.append(fn)
+
+    if len(unique_files) == 1:
+        first_loc = (passages[0].location or "").strip()
+        if len(first_loc) > 55:
+            first_loc = first_loc[:52] + "..."
+        if len(passages) == 1:
+            return f"{unique_files[0]} ({first_loc})" if first_loc else unique_files[0]
+        loc_hint = f" ({first_loc})" if first_loc else ""
+        return f"{len(passages)} excerpts from {unique_files[0]}{loc_hint}"
+
+    return f"{len(passages)} excerpts from {_summarize_unique_files(passages, max_names=2)}"
 
 
 def answer_question_stream(
@@ -444,6 +507,14 @@ def answer_question_stream(
         return
 
     is_ask = mode == "ask"
+    ws = db.get_workspace(workspace_id)
+    counts = db.get_workspace_status_counts(workspace_id)
+    if ws is not None and counts.get("indexed", 0) > 0:
+        initial_status = f'Searching {counts["indexed"]:,} indexed file(s) in "{ws.name}"...'
+    else:
+        initial_status = "Searching indexed files for matching passages..."
+    yield {"type": "status", "message": initial_status}
+
     embed_model: str | None = None
     if ollama_client is not None:
         detect_fn = getattr(ollama_client, "detect_embedding_model", None)
@@ -453,16 +524,48 @@ def answer_question_stream(
             except Exception:
                 embed_model = None
 
-    results = search_passages(
-        db,
-        workspace_id,
-        cleaned_query,
-        top_k=top_k,
-        diversify_files=is_ask,
-        ollama_client=ollama_client if embed_model else None,
-        embed_model=embed_model,
-    )
-    hybrid_used = bool(embed_model and db.get_embedding_count(workspace_id, embed_model) > 0)
+    # Run search in a lightweight worker thread so intermediate status messages
+    # (e.g., semantic reranking) stream immediately to the UI before sources return.
+    status_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+    def _search_worker() -> None:
+        try:
+            found = search_passages(
+                db,
+                workspace_id,
+                cleaned_query,
+                top_k=top_k,
+                diversify_files=is_ask,
+                ollama_client=ollama_client if embed_model else None,
+                embed_model=embed_model,
+                on_status=lambda msg: status_q.put(("status", msg)),
+            )
+            status_q.put(("done", found))
+        except Exception as exc:
+            status_q.put(("error", exc))
+
+    t = threading.Thread(target=_search_worker, daemon=True)
+    t.start()
+
+    results: list[SearchResult] = []
+    last_status = initial_status
+    while True:
+        kind, val = status_q.get()
+        if kind == "status":
+            if (
+                val
+                and val != last_status
+                and val != "Searching indexed files for matching passages..."
+            ):
+                last_status = val
+                yield {"type": "status", "message": val}
+        elif kind == "error":
+            raise val
+        elif kind == "done":
+            results = val
+            break
+
+    hybrid_used, hybrid_mode = _resolve_hybrid_mode(db, workspace_id, embed_model)
 
     if not is_ask:
         res = AnswerResult(
@@ -473,6 +576,7 @@ def answer_question_stream(
             results=results,
             notice=None if results else "No matching passages found in the active workspace.",
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
         yield {"type": "final", "result": asdict(res)}
@@ -488,10 +592,11 @@ def answer_question_stream(
             status="calculation_outside_mvp",
             answer=calc_msg,
             citations_valid=True,
-            cited_source_ids=[r.source_id for r in calc_results if r.extension in {".xlsx", ".csv"}][:2],
+            cited_source_ids=[r.source_id for r in calc_results if r.extension in _TABULAR_EXTENSIONS][:2],
             results=calc_results,
             notice="Full-table calculations are outside this MVP.",
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
         yield {"type": "final", "result": asdict(res)}
@@ -506,6 +611,7 @@ def answer_question_stream(
             results=[],
             notice="No matching passages were found in the active workspace.",
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
         yield {"type": "final", "result": asdict(res)}
@@ -517,6 +623,7 @@ def answer_question_stream(
         "mode": "ask",
         "results": [asdict(r) for r in results],
         "hybrid_used": hybrid_used,
+        "hybrid_mode": hybrid_mode,
         "embedding_model": embed_model if hybrid_used else None,
     }
 
@@ -532,6 +639,7 @@ def answer_question_stream(
                 "Showing ranked source excerpts below so you can verify the answer directly."
             ),
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
         yield {"type": "final", "result": asdict(res)}
@@ -540,18 +648,31 @@ def answer_question_stream(
     llm_passages = _select_passages_for_llm(results)
     valid_ids = {r.source_id for r in llm_passages}
     user_prompt = build_user_prompt(cleaned_query, llm_passages)
+    active_model = model_name.strip()
+    targets_summary = _summarize_passage_targets(llm_passages)
+    files_summary = _summarize_unique_files(llm_passages)
+
+    yield {
+        "type": "status",
+        "message": f"Reading {targets_summary} with {active_model}...",
+    }
 
     stream_fn = getattr(ollama_client, "generate_stream", None)
     chunks: list[str] = []
+    first_token_seen = False
     try:
         if stream_fn is not None:
-            for tok in stream_fn(model_name.strip(), SYSTEM_PROMPT, user_prompt):
+            for tok in stream_fn(active_model, SYSTEM_PROMPT, user_prompt):
+                if not first_token_seen:
+                    first_token_seen = True
+                    yield {"type": "status", "message": f"Writing cited answer from {files_summary}..."}
                 chunks.append(tok)
                 yield {"type": "token", "text": tok}
             raw_answer = "".join(chunks).strip()
         else:
-            raw_answer = ollama_client.generate(model_name.strip(), SYSTEM_PROMPT, user_prompt)
+            raw_answer = ollama_client.generate(active_model, SYSTEM_PROMPT, user_prompt)
             if raw_answer:
+                yield {"type": "status", "message": f"Writing cited answer from {files_summary}..."}
                 yield {"type": "token", "text": raw_answer}
     except Exception as exc:
         res = AnswerResult(
@@ -562,6 +683,7 @@ def answer_question_stream(
             results=results,
             notice=f"Local model request failed ({exc}). Showing verified source excerpts below.",
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
         yield {"type": "final", "result": asdict(res)}
@@ -570,7 +692,7 @@ def answer_question_stream(
     is_valid, cited_ids, reason = validate_answer_citations(raw_answer, valid_ids)
 
     if not is_valid:
-        yield {"type": "status", "message": "Verifying and formatting citations..."}
+        yield {"type": "status", "message": f"Double-checking citations against {files_summary}..."}
         valid_id_list = ", ".join(r.source_id for r in llm_passages)
         repair_prompt = (
             f"{user_prompt}\n\n"
@@ -603,6 +725,7 @@ def answer_question_stream(
                 "Review the retrieved source excerpts below."
             ),
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
     elif reason == "unverifiable":
@@ -615,6 +738,7 @@ def answer_question_stream(
             results=results,
             notice=None,
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
     else:
@@ -627,6 +751,7 @@ def answer_question_stream(
             results=results,
             notice=None,
             hybrid_used=hybrid_used,
+            hybrid_mode=hybrid_mode,
             embedding_model=embed_model if hybrid_used else None,
         )
 

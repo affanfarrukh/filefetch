@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import queue
+import shutil
+import string
+import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -14,7 +19,17 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from src.config import APP_NAME, DEFAULT_OLLAMA_URL, DEFAULT_TOP_K, get_data_dir, get_db_path
+from src.config import (
+    APP_NAME,
+    DEFAULT_OLLAMA_URL,
+    DEFAULT_TOP_K,
+    get_configured_index_dir,
+    get_data_dir,
+    get_db_path,
+    get_default_app_data_dir,
+    is_subpath,
+    save_configured_index_dir,
+)
 from src.database import IndexDatabase
 from src.indexer import refresh_workspace
 from src.ollama_client import OllamaClient
@@ -94,6 +109,128 @@ class PullModelRequest(BaseModel):
     model: str = Field(min_length=1)
 
 
+class StartRefreshRequest(BaseModel):
+    force_full: bool = False
+
+
+class MoveStorageRequest(BaseModel):
+    target_dir: str = Field(min_length=1)
+    move_existing: bool = True
+
+
+class BackgroundIndexManager:
+    """Tracks per-workspace background indexing jobs with live progress and cancel support."""
+
+    def __init__(self, db: IndexDatabase, ollama_client: OllamaClient) -> None:
+        self._db = db
+        self._client = ollama_client
+        self._lock = threading.Lock()
+        self._jobs: dict[int, dict[str, Any]] = {}
+        self._cancel_events: dict[int, threading.Event] = {}
+
+    def start(self, workspace_id: int, *, force_full: bool = False) -> dict[str, Any]:
+        with self._lock:
+            existing = self._jobs.get(workspace_id)
+            if existing and existing.get("running"):
+                return dict(existing)
+
+            cancel_ev = threading.Event()
+            self._cancel_events[workspace_id] = cancel_ev
+            job_state: dict[str, Any] = {
+                "workspace_id": workspace_id,
+                "running": True,
+                "phase": "scanning",
+                "scanned": 0,
+                "total_files": 0,
+                "indexed": 0,
+                "unchanged": 0,
+                "skipped": 0,
+                "needs_ocr": 0,
+                "failed": 0,
+                "removed": 0,
+                "current_file": "",
+                "percent": 0.0,
+                "cancelled": False,
+                "error": None,
+                "summary": None,
+            }
+            self._jobs[workspace_id] = job_state
+
+        def worker() -> None:
+            def on_progress(snap: dict[str, Any]) -> None:
+                with self._lock:
+                    cur = self._jobs.get(workspace_id)
+                    if cur is not None:
+                        cur.update(snap)
+
+            try:
+                summary = refresh_workspace(
+                    self._db,
+                    workspace_id,
+                    ollama_client=self._client,
+                    on_progress=on_progress,
+                    cancel_event=cancel_ev,
+                    force_full=force_full,
+                )
+                with self._lock:
+                    cur = self._jobs.get(workspace_id)
+                    if cur is not None:
+                        cur["running"] = False
+                        cur["cancelled"] = summary.cancelled
+                        cur["phase"] = "cancelled" if summary.cancelled else "done"
+                        cur["percent"] = cur.get("percent", 100.0) if summary.cancelled else 100.0
+                        cur["summary"] = asdict(summary)
+            except Exception as exc:
+                with self._lock:
+                    cur = self._jobs.get(workspace_id)
+                    if cur is not None:
+                        cur["running"] = False
+                        cur["phase"] = "error"
+                        cur["error"] = str(exc)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        return self.get_status(workspace_id)
+
+    def cancel(self, workspace_id: int) -> dict[str, Any]:
+        with self._lock:
+            ev = self._cancel_events.get(workspace_id)
+            if ev is not None:
+                ev.set()
+            cur = self._jobs.get(workspace_id)
+            if cur is not None and cur.get("running"):
+                cur["phase"] = "cancelling"
+        return self.get_status(workspace_id)
+
+    def has_running_jobs(self) -> bool:
+        with self._lock:
+            return any(bool(j.get("running")) for j in self._jobs.values())
+
+    def get_status(self, workspace_id: int) -> dict[str, Any]:
+        with self._lock:
+            cur = self._jobs.get(workspace_id)
+            if cur is not None:
+                return dict(cur)
+        return {
+            "workspace_id": workspace_id,
+            "running": False,
+            "phase": "idle",
+            "scanned": 0,
+            "total_files": 0,
+            "indexed": 0,
+            "unchanged": 0,
+            "skipped": 0,
+            "needs_ocr": 0,
+            "failed": 0,
+            "removed": 0,
+            "current_file": "",
+            "percent": 0.0,
+            "cancelled": False,
+            "error": None,
+            "summary": None,
+        }
+
+
 def create_app(
     *,
     db_path: Path | None = None,
@@ -101,7 +238,7 @@ def create_app(
     frontend_dist_dir: Path | None = None,
 ) -> FastAPI:
     """Create a localhost-only FastAPI application instance."""
-    app = FastAPI(title=APP_NAME, version="1.0.0", docs_url=None, redoc_url=None)
+    app = FastAPI(title=APP_NAME, version="1.2.0", docs_url=None, redoc_url=None)
 
     # Allow Vite dev server during local development only (strictly localhost origins)
     app.add_middleware(
@@ -120,9 +257,11 @@ def create_app(
     resolved_db_path = Path(db_path) if db_path is not None else get_db_path()
     db = IndexDatabase(resolved_db_path)
     client = ollama_client if ollama_client is not None else OllamaClient(base_url=DEFAULT_OLLAMA_URL)
+    index_manager = BackgroundIndexManager(db, client)
 
     app.state.db = db
     app.state.ollama_client = client
+    app.state.index_manager = index_manager
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -156,6 +295,11 @@ def create_app(
         try:
             ws = db.create_workspace(name_clean, str(folder))
         except Exception as exc:
+            if "unique" in str(exc).lower():
+                raise HTTPException(
+                    status_code=409,
+                    detail=f'A workspace named "{name_clean}" already exists. Select it from the Workspace dropdown or choose a different name.',
+                ) from exc
             raise HTTPException(status_code=400, detail=f"Could not create workspace: {exc}") from exc
 
         try:
@@ -205,6 +349,67 @@ def create_app(
             "files": [asdict(f) for f in db.list_files(workspace_id)],
         }
 
+    @app.post("/api/workspaces/create-async")
+    def create_workspace_async(payload: CreateWorkspaceRequest) -> dict[str, Any]:
+        folder = normalize_folder_input(payload.folder_path)
+        if folder is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Folder path does not exist or is not a valid directory.",
+            )
+        name_clean = payload.name.strip() or folder.name or str(folder)
+        try:
+            ws = db.create_workspace(name_clean, str(folder))
+        except Exception as exc:
+            if "unique" in str(exc).lower():
+                raise HTTPException(
+                    status_code=409,
+                    detail=f'A workspace named "{name_clean}" already exists. Select it from the Workspace dropdown or choose a different name.',
+                ) from exc
+            raise HTTPException(status_code=400, detail=f"Could not create workspace: {exc}") from exc
+
+        job = index_manager.start(ws.id, force_full=False)
+        return {
+            "workspace": {
+                **asdict(ws),
+                "folder_exists": folder.is_dir(),
+                "counts": db.get_workspace_status_counts(ws.id),
+            },
+            "job": job,
+        }
+
+    @app.post("/api/workspaces/{workspace_id}/refresh/start")
+    def start_refresh_async(
+        workspace_id: int, payload: StartRefreshRequest | None = None
+    ) -> dict[str, Any]:
+        ws = db.get_workspace(workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+        force = bool(payload.force_full) if payload is not None else False
+        job = index_manager.start(workspace_id, force_full=force)
+        return {"job": job}
+
+    @app.post("/api/workspaces/{workspace_id}/refresh/cancel")
+    def cancel_refresh_async(workspace_id: int) -> dict[str, Any]:
+        ws = db.get_workspace(workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+        return {"job": index_manager.cancel(workspace_id)}
+
+    @app.get("/api/workspaces/{workspace_id}/index-status")
+    def get_index_status(workspace_id: int) -> dict[str, Any]:
+        ws = db.get_workspace(workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+        return {
+            "job": index_manager.get_status(workspace_id),
+            "workspace": {
+                **asdict(ws),
+                "folder_exists": Path(ws.folder_path).is_dir(),
+                "counts": db.get_workspace_status_counts(workspace_id),
+            },
+        }
+
     @app.delete("/api/workspaces/{workspace_id}")
     def delete_ws(workspace_id: int) -> dict[str, Any]:
         ws = db.get_workspace(workspace_id)
@@ -212,6 +417,56 @@ def create_app(
             raise HTTPException(status_code=404, detail="Workspace not found.")
         db.delete_workspace(workspace_id)
         return {"deleted": True, "workspace_id": workspace_id}
+
+    @app.post("/api/workspaces/{workspace_id}/delete-stream")
+    def delete_ws_stream(workspace_id: int) -> StreamingResponse:
+        ws = db.get_workspace(workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+
+        def event_stream():
+            q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+            def on_progress(ev: dict[str, Any]) -> None:
+                q.put(ev)
+
+            def worker() -> None:
+                try:
+                    db.delete_workspace(workspace_id, on_progress=on_progress)
+                except Exception as exc:
+                    q.put(
+                        {
+                            "phase": "error",
+                            "message": str(exc),
+                            "percent": 0.0,
+                            "deleted_passages": 0,
+                            "total_passages": 0,
+                            "error": str(exc),
+                        }
+                    )
+                finally:
+                    q.put(None)
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+
+            while True:
+                try:
+                    item = q.get(timeout=0.5)
+                except queue.Empty:
+                    if not thread.is_alive():
+                        break
+                    yield ": keep-alive\n\n"
+                    continue
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item)}\n\n"
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     # --- Search & Grounded Q&A ---
 
@@ -272,10 +527,155 @@ def create_app(
         chosen, err = pick_folder_dialog(payload.initial_dir)
         return {"folder_path": chosen, "error": err}
 
+    # --- Index Storage Location ---
+
+    def _list_available_drives() -> list[dict[str, Any]]:
+        drives: list[dict[str, Any]] = []
+        if os.name == "nt":
+            for letter in string.ascii_uppercase:
+                root = Path(f"{letter}:\\")
+                if not root.exists():
+                    continue
+                try:
+                    usage = shutil.disk_usage(root)
+                    drives.append(
+                        {
+                            "drive": f"{letter}:\\",
+                            "suggested_path": f"{letter}:\\FileFetchData",
+                            "free_gb": round(usage.free / (1024 ** 3), 2),
+                            "total_gb": round(usage.total / (1024 ** 3), 1),
+                        }
+                    )
+                except OSError:
+                    continue
+        else:
+            try:
+                usage = shutil.disk_usage(Path.home())
+                drives.append(
+                    {
+                        "drive": str(Path.home()),
+                        "suggested_path": str(Path.home() / "FileFetchData"),
+                        "free_gb": round(usage.free / (1024 ** 3), 2),
+                        "total_gb": round(usage.total / (1024 ** 3), 1),
+                    }
+                )
+            except OSError:
+                pass
+        return drives
+
+    def _build_storage_status() -> dict[str, Any]:
+        cur_dir = db.db_path.parent.resolve()
+        db_bytes = 0
+        for suf in ("", "-wal", "-shm"):
+            p = Path(str(db.db_path) + suf)
+            if p.is_file():
+                try:
+                    db_bytes += p.stat().st_size
+                except OSError:
+                    pass
+        try:
+            usage = shutil.disk_usage(cur_dir)
+            free_gb = round(usage.free / (1024 ** 3), 2)
+            total_gb = round(usage.total / (1024 ** 3), 1)
+        except OSError:
+            free_gb = 0.0
+            total_gb = 0.0
+
+        default_dir = get_default_app_data_dir().resolve()
+        is_custom = os.path.normcase(str(cur_dir)) != os.path.normcase(str(default_dir))
+        return {
+            "index_dir": str(cur_dir),
+            "db_path": str(db.db_path.resolve()),
+            "db_size_mb": round(db_bytes / (1024 ** 2), 2),
+            "free_space_gb": free_gb,
+            "total_space_gb": total_gb,
+            "low_disk_space": free_gb < 2.0,
+            "is_custom_location": is_custom,
+            "drives": _list_available_drives(),
+        }
+
+    @app.get("/api/storage/status")
+    def storage_status() -> dict[str, Any]:
+        return _build_storage_status()
+
+    @app.post("/api/storage/move")
+    def move_storage(payload: MoveStorageRequest) -> dict[str, Any]:
+        if index_manager.has_running_jobs():
+            raise HTTPException(
+                status_code=409,
+                detail="Stop active indexing before moving the index storage folder.",
+            )
+
+        raw_target = payload.target_dir.strip().strip('"').strip("'")
+        if not raw_target:
+            raise HTTPException(status_code=400, detail="Please enter or select a destination folder.")
+
+        try:
+            target_path = Path(raw_target).expanduser().resolve()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid destination path: {exc}") from exc
+
+        # Never allow storing index.db inside any user source workspace folder (read-only guarantee)
+        for ws in db.list_workspaces():
+            ws_root = Path(ws.folder_path)
+            if is_subpath(target_path, ws_root):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f'Index storage folder cannot be inside workspace folder "{ws.name}" '
+                        f"({ws.folder_path}). Choose a separate folder (e.g., D:\\FileFetchData)."
+                    ),
+                )
+
+        try:
+            target_path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot create or write to destination folder: {exc}",
+            ) from exc
+
+        # Verify enough free disk space on target drive before moving
+        if payload.move_existing and db.db_path.is_file():
+            needed = db.db_path.stat().st_size + 50 * 1024 * 1024
+            try:
+                free_dest = shutil.disk_usage(target_path).free
+                if free_dest < needed:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Not enough free space on destination drive "
+                            f"({round(free_dest / (1024 ** 3), 2)} GB free, need at least "
+                            f"{round(needed / (1024 ** 3), 2)} GB)."
+                        ),
+                    )
+            except HTTPException:
+                raise
+            except OSError:
+                pass
+
+        try:
+            move_info = db.move_database_to(target_path, move_existing=payload.move_existing)
+            # Only persist to user settings.json when running normally (not in isolated db_path unit tests)
+            if db_path is None:
+                save_configured_index_dir(target_path)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Could not move index: {exc}") from exc
+
+        msg = (
+            f"Index moved to {target_path} and space reclaimed on previous drive."
+            if move_info.get("old_removed")
+            else f"Index storage folder set to {target_path}."
+        )
+        return {"ok": True, "message": msg, "storage": _build_storage_status()}
+
     # --- Ollama Status, Setup & Model Manager ---
 
     def _plan_path() -> Path:
-        return db.db_path.parent / "setup_plan.json"
+        local_plan = db.db_path.parent / "setup_plan.json"
+        if local_plan.is_file() or db_path is not None:
+            return local_plan
+        return get_default_app_data_dir() / "setup_plan.json"
 
     def _read_setup_plan() -> dict[str, Any] | None:
         p = _plan_path()

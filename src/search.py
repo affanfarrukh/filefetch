@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
-from src.config import DEFAULT_TOP_K
+from src.config import DEFAULT_TOP_K, FULL_EMBEDDING_PASSAGE_LIMIT, RERANK_CANDIDATE_LIMIT
 from src.database import IndexDatabase
-from src.embeddings import semantic_search_passages
+from src.embeddings import rerank_candidates_semantically, semantic_search_passages
 from src.models import SearchResult
 
 STOPWORDS: frozenset[str] = frozenset(
@@ -161,11 +161,14 @@ def search_passages(
     max_per_file_first_pass: int = 2,
     ollama_client: Any = None,
     embed_model: str | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> list[SearchResult]:
     """Search passages strictly within workspace_id using Hybrid FTS5 + optional local embeddings."""
     parsed = parse_query(query)
     if not parsed.content_tokens and not parsed.phrases:
         return []
+    if on_status is not None:
+        on_status("Searching indexed files for matching passages...")
 
     candidate_limit = max(top_k * 8, 40)
     exact_scores: dict[int, float] = {}
@@ -235,46 +238,70 @@ def search_passages(
             candidate_ids.add(pid)
             overview_boosts[pid] = boost
 
-    # 3. Direct filename / exact phrase / identifier LIKE fallback within workspace_id
+    # 3. Direct filename / path LIKE fallback within workspace_id (fast: scans tiny files table only;
+    # full-text content is already indexed by passages_fts_exact / passages_fts).
     like_terms = list(parsed.phrases) + list(parsed.identifier_tokens)
     if not like_terms and len(parsed.raw) <= 80 and "." in parsed.raw:
         like_terms.append(parsed.raw)
 
     if like_terms:
         with db.connect() as conn:
+            matched_file_ids: list[int] = []
             for term in like_terms[:6]:
                 pat = f"%{term}%"
-                rows = conn.execute(
+                f_rows = conn.execute(
                     """
-                    SELECT p.id
-                    FROM passages p
-                    JOIN files f ON f.id = p.file_id
-                    WHERE p.workspace_id = ?
+                    SELECT id
+                    FROM files
+                    WHERE workspace_id = ?
+                      AND status = 'indexed'
                       AND (
-                          LOWER(f.filename) LIKE LOWER(?)
-                          OR LOWER(f.relative_path) LIKE LOWER(?)
-                          OR LOWER(p.content) LIKE LOWER(?)
+                          LOWER(filename) LIKE LOWER(?)
+                          OR LOWER(relative_path) LIKE LOWER(?)
                       )
+                    LIMIT 15
+                    """,
+                    (workspace_id, pat, pat),
+                ).fetchall()
+                for fr in f_rows:
+                    fid = int(fr["id"])
+                    if fid not in matched_file_ids:
+                        matched_file_ids.append(fid)
+
+            if matched_file_ids:
+                f_ph = ",".join("?" for _ in matched_file_ids)
+                p_rows = conn.execute(
+                    f"""
+                    SELECT id
+                    FROM passages
+                    WHERE workspace_id = ? AND file_id IN ({f_ph}) AND chunk_index < 3
                     LIMIT ?
                     """,
-                    (workspace_id, pat, pat, pat, candidate_limit),
+                    [workspace_id, *matched_file_ids, candidate_limit],
                 ).fetchall()
-                for r in rows:
+                for r in p_rows:
                     candidate_ids.add(int(r["id"]))
 
-    # 3b. Optional local semantic vector retrieval (strictly scoped to workspace_id)
+    # 3b. Optional local semantic vector retrieval (strictly scoped to workspace_id).
+    # Small/medium workspaces (<= FULL_EMBEDDING_PASSAGE_LIMIT) use full-corpus embeddings;
+    # huge workspaces (> 5,000 passages, e.g. 10 GB folders) use fast two-stage reranking below.
     semantic_scores: dict[int, float] = {}
+    use_two_stage_rerank = False
     if ollama_client is not None:
-        sem_map, _used_embed = semantic_search_passages(
-            db,
-            workspace_id,
-            parsed.raw,
-            ollama_client,
-            embed_model=embed_model,
-            limit=candidate_limit,
-        )
-        semantic_scores = sem_map
-        candidate_ids.update(semantic_scores.keys())
+        ws_passage_count = db.get_passage_count(workspace_id)
+        if ws_passage_count <= FULL_EMBEDDING_PASSAGE_LIMIT:
+            sem_map, _used_embed = semantic_search_passages(
+                db,
+                workspace_id,
+                parsed.raw,
+                ollama_client,
+                embed_model=embed_model,
+                limit=candidate_limit,
+            )
+            semantic_scores = sem_map
+            candidate_ids.update(semantic_scores.keys())
+        else:
+            use_two_stage_rerank = True
 
     if not candidate_ids:
         return []
@@ -381,6 +408,38 @@ def search_passages(
         return []
 
     scored_items.sort(key=lambda pair: (-pair[0], pair[1]["relative_path"].lower(), pair[1]["passage_id"]))
+
+    # Stage 2 semantic reranking for large workspaces (> FULL_EMBEDDING_PASSAGE_LIMIT passages)
+    if use_two_stage_rerank and ollama_client is not None and len(scored_items) > 1:
+        top_for_rerank = [item for _sc, item in scored_items[:RERANK_CANDIDATE_LIMIT]]
+        if on_status is not None:
+            seen_names: list[str] = []
+            for cand in top_for_rerank:
+                fn = str(cand.get("filename", "")).strip()
+                if fn and fn not in seen_names:
+                    seen_names.append(fn)
+            if len(seen_names) > 2:
+                files_label = f"{seen_names[0]}, {seen_names[1]} +{len(seen_names) - 2} more"
+            else:
+                files_label = ", ".join(seen_names) if seen_names else "matched files"
+            m_label = f" ({embed_model})" if embed_model else ""
+            on_status(f"Ranking {len(top_for_rerank)} matches across {files_label}{m_label}...")
+        rerank_map, _used_model = rerank_candidates_semantically(
+            parsed.raw,
+            top_for_rerank,
+            ollama_client,
+            embed_model=embed_model,
+        )
+        if rerank_map:
+            boosted: list[tuple[float, dict[str, Any]]] = []
+            for base_sc, item in scored_items:
+                sim = rerank_map.get(int(item["passage_id"]), 0.0)
+                add = (sim - 0.30) * 32.0 if sim >= 0.35 else 0.0
+                new_sc = round(base_sc + add, 4)
+                item["score"] = new_sc
+                boosted.append((new_sc, item))
+            boosted.sort(key=lambda pair: (-pair[0], pair[1]["relative_path"].lower(), pair[1]["passage_id"]))
+            scored_items = boosted
 
     if diversify_files:
         selected: list[dict[str, Any]] = []

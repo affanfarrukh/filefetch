@@ -81,6 +81,12 @@ def test_api_workspace_lifecycle_search_ask_and_open_file(tmp_path: Path) -> Non
     ws_id = ws["id"]
     assert ws["counts"]["indexed"] == 2
 
+    # Duplicate workspace name returns friendly 409 message instead of raw SQLite constraint text
+    r_dup = client.post("/api/workspaces", json={"name": "Client Alpha", "folder_path": str(docs)})
+    assert r_dup.status_code == 409
+    assert "already exists" in r_dup.json()["detail"].lower()
+    assert "unique constraint" not in r_dup.json()["detail"].lower()
+
     # List workspaces
     r_list = client.get("/api/workspaces")
     assert r_list.status_code == 200
@@ -183,4 +189,92 @@ def test_api_setup_plan_and_already_installed_model_skip(tmp_path: Path) -> None
     assert client.post("/api/setup/clear-plan").status_code == 200
     st_after = client.get("/api/setup/status").json()
     assert st_after["pending_plan"] is None
+
+
+def test_api_delete_workspace_stream_reports_progress(tmp_path: Path) -> None:
+    import json
+
+    dir1 = tmp_path / "ws_one"
+    dir2 = tmp_path / "ws_two"
+    dir1.mkdir()
+    dir2.mkdir()
+    (dir1 / "a.txt").write_text("Workspace one document alpha.\n", encoding="utf-8")
+    (dir2 / "b.txt").write_text("Workspace two document beta.\n", encoding="utf-8")
+
+    client = _make_client(tmp_path)
+    ws1 = client.post("/api/workspaces", json={"name": "WS1", "folder_path": str(dir1)}).json()["workspace"]
+    ws2 = client.post("/api/workspaces", json={"name": "WS2", "folder_path": str(dir2)}).json()["workspace"]
+
+    # Multi-workspace removal streams chunked passage deletion + metadata + reclaiming + done
+    r_stream1 = client.post(f"/api/workspaces/{ws1['id']}/delete-stream")
+    assert r_stream1.status_code == 200
+    events1 = [
+        json.loads(line[5:].strip())
+        for line in r_stream1.text.splitlines()
+        if line.startswith("data:")
+    ]
+    phases1 = [e["phase"] for e in events1]
+    assert "preparing" in phases1
+    assert "deleting_passages" in phases1
+    assert "reclaiming" in phases1
+    assert phases1[-1] == "done"
+    assert events1[-1]["percent"] == 100.0
+    assert len(client.get("/api/workspaces").json()["workspaces"]) == 1
+
+    # Last-workspace removal streams fast reclaim + done
+    r_stream2 = client.post(f"/api/workspaces/{ws2['id']}/delete-stream")
+    assert r_stream2.status_code == 200
+    events2 = [
+        json.loads(line[5:].strip())
+        for line in r_stream2.text.splitlines()
+        if line.startswith("data:")
+    ]
+    phases2 = [e["phase"] for e in events2]
+    assert "preparing" in phases2
+    assert "reclaiming" in phases2
+    assert "deleting_passages" not in phases2
+    assert phases2[-1] == "done"
+    assert events2[-1]["percent"] == 100.0
+    assert client.get("/api/workspaces").json()["workspaces"] == []
+
+
+def test_api_storage_status_and_move_index_folder(tmp_path: Path) -> None:
+    docs = tmp_path / "source_docs"
+    docs.mkdir()
+    (docs / "note.txt").write_text("Storage move verification token: DELTA-909.\n", encoding="utf-8")
+
+    client = _make_client(tmp_path)
+    ws = client.post("/api/workspaces", json={"name": "MoveWS", "folder_path": str(docs)}).json()["workspace"]
+
+    r_st = client.get("/api/storage/status")
+    assert r_st.status_code == 200
+    st = r_st.json()
+    assert st["db_size_mb"] >= 0
+    assert isinstance(st["drives"], list)
+
+    # Moving into a workspace's own source folder is rejected (read-only guarantee)
+    r_bad = client.post("/api/storage/move", json={"target_dir": str(docs / "sub"), "move_existing": True})
+    assert r_bad.status_code == 400
+    assert "cannot be inside workspace" in r_bad.json()["detail"].lower()
+
+    # Moving to a separate directory preserves workspace & searchable passages and removes old DB
+    old_db = Path(st["db_path"])
+    new_dir = tmp_path / "custom_index_drive"
+    r_move = client.post("/api/storage/move", json={"target_dir": str(new_dir), "move_existing": True})
+    assert r_move.status_code == 200
+    moved_st = r_move.json()["storage"]
+    assert Path(moved_st["index_dir"]).resolve() == new_dir.resolve()
+    assert (new_dir / "index.db").is_file()
+    assert not old_db.exists()
+
+    # Search continues working seamlessly after live move
+    r_q = client.post(
+        "/api/query",
+        json={"workspace_id": ws["id"], "query": "DELTA-909", "mode": "search", "top_k": 5},
+    )
+    assert r_q.status_code == 200
+    assert len(r_q.json()["results"]) == 1
+    assert "DELTA-909" in r_q.json()["results"][0]["content"]
+
+
 

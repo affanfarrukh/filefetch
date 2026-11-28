@@ -20,11 +20,16 @@ A Windows-first, offline-capable local document search and question-answering de
 
 | Format | Extractor | Preserved Source Location |
 |---|---|---|
-| Text-based PDF (`.pdf`) | `pypdf` | Page number (`Page 1`, etc.). Image-only PDFs are flagged as **Needs OCR** without blocking the rest of the folder. |
-| Word (`.docx`) | `python-docx` | Heading + paragraph/table position (`Heading "Timeline" — Paragraph 3`, `Table 1, Rows 2-4`). Word tables are retained. |
-| Excel (`.xlsx`) | `openpyxl` | Sheet name, row range, and column headers (`Sheet "Q2 Forecast", Rows 2-6 (Columns: ...)`). |
-| CSV (`.csv`) | Python `csv` | Line range and column headers (`Lines 2-5 (Columns: ...)`). |
-| Plain Text / Markdown (`.txt`, `.md`, `.markdown`) | Built-in | Line range (and Markdown section heading when present). |
+| Text-based PDF (`.pdf`) | `pypdfium2` (Apache 2.0, fast PDFium engine) with `pypdf` fallback | Page number (`Page 1`, etc.). Image-only PDFs are flagged as **Needs OCR** without blocking the rest of the folder. |
+| Word (`.docx`, `.doc`) | `python-docx` (`.docx`) / `olefile` MS-DOC parser (`.doc`) | Heading + paragraph/table position (`.docx`) or document sections & tables (`.doc`). |
+| PowerPoint (`.pptx`, `.ppt`) | `python-pptx` (`.pptx`) / `olefile` MS-PPT parser (`.ppt`) | Slide number, slide title, tables, and speaker notes (`Slide 3 — "Q2 Roadmap"`). |
+| Excel (`.xlsx`, `.xls`) | `openpyxl` (`.xlsx`) / `xlrd` (`.xls`) | Sheet name, row range, and column headers (`Sheet "Q2 Forecast", Rows 2-6 (Columns: ...)`). |
+| OpenDocument (`.odt`, `.ods`, `.odp`) | Built-in `zipfile` + `xml.etree` | Headings/paragraphs/tables (`.odt`), sheet/row ranges/headers (`.ods`), slide numbers/titles/notes (`.odp`). |
+| CSV / TSV (`.csv`, `.tsv`) | Python `csv` | Line range and column headers (`Lines 2-5 (Columns: ...)`). |
+| Web & Markup (`.html`, `.htm`, `.xml`) | Built-in `html.parser` / `xml.etree` | Page title / HTML headings or XML element sections (scripts & styles stripped). |
+| Rich Text (`.rtf`) | `striprtf` | Document section / part numbers. |
+| Saved Emails (`.eml`) | Built-in `email` | Email subject, sender, recipients, date, and body parts. |
+| Plain Text, Markdown & Structured Text (`.txt`, `.md`, `.markdown`, `.log`, `.text`, `.json`, `.yaml`, `.yml`, `.ini`, `.cfg`, `.rst`) | Built-in | Line range (and Markdown section heading when present). |
 
 ---
 
@@ -37,7 +42,8 @@ A Windows-first, offline-capable local document search and question-answering de
   - Conflicting sources show each value with its separate citation.
   - Full-table spreadsheet calculation requests point to the relevant workbook/sheet without estimating partial totals.
 - **Incremental Refresh:** Adds new/modified files, removes deleted files, prevents duplicates on repeat refreshes, and purges stale passages if a changed file becomes unreadable.
-- **Native Windows Desktop App & Installer:** Opens in a native Edge WebView2 window with window-owned Windows Explorer **Browse folder...** and **Open original** (`os.startfile`), plus an Inno Setup wizard (`FileFetch-Setup-1.0.0.exe`) with license agreement, LLM model selection (`phi3:mini`, `nomic-embed-text`, `gemma4:e2b`), desktop shortcut choice, and live first-launch download progress bar (skipping any models already installed).
+- **10 GB+ Large-Folder Scalability (v1.1):** Fast C++ PDFium extraction (`pypdfium2`), stat-first Refresh (`size + mtime_ns` skips unchanged files in milliseconds), background multi-core indexing with live progress bar and **Stop Indexing** / **Full Re-index** controls, and automatic **two-stage semantic reranking** for large workspaces (>5,000 passages) without upfront CPU embedding delays.
+- **Native Windows Desktop App & Installer:** Opens in a native Edge WebView2 window with window-owned Windows Explorer **Browse folder...** and **Open original** (`os.startfile`), plus an Inno Setup wizard (`FileFetch-Setup-1.2.0.exe`) with license agreement, LLM model selection (`phi3:mini`, `nomic-embed-text`, `gemma4:e2b`), desktop shortcut choice, and live first-launch download progress bar (skipping any models already installed).
 
 ---
 
@@ -88,7 +94,7 @@ Open **Setup & Models** in the FileFetch sidebar to:
 
 ---
 
-## Building the Distributable Windows Installer (`FileFetch-Setup-1.0.0.exe`)
+## Building the Distributable Windows Installer (`FileFetch-Setup-1.2.0.exe`)
 
 1. Install **Inno Setup 6** once on your build machine:
 
@@ -102,7 +108,7 @@ Open **Setup & Models** in the FileFetch sidebar to:
    powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
    ```
 
-   This builds `frontend/dist`, bundles a self-contained **Windows Embeddable Python 3.12** runtime with `requirements-desktop.txt`, verifies all imports, and compiles **`dist\installer\FileFetch-Setup-1.0.0.exe`**.
+   This builds `frontend/dist`, bundles a self-contained **Windows Embeddable Python 3.12** runtime with `requirements-desktop.txt`, verifies all imports, and compiles **`dist\installer\FileFetch-Setup-1.2.0.exe`**.
 
 ---
 

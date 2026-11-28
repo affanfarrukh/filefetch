@@ -20,8 +20,43 @@ DEFAULT_EMBEDDING_MODELS: tuple[str, ...] = (
     "snowflake-arctic-embed",
 )
 
+PLAIN_TEXT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".markdown",
+        ".log",
+        ".text",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".ini",
+        ".cfg",
+        ".rst",
+    }
+)
+
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
-    {".pdf", ".docx", ".xlsx", ".csv", ".txt", ".md", ".markdown"}
+    {
+        ".pdf",
+        ".docx",
+        ".doc",
+        ".pptx",
+        ".ppt",
+        ".xlsx",
+        ".xls",
+        ".csv",
+        ".tsv",
+        ".html",
+        ".htm",
+        ".xml",
+        ".rtf",
+        ".eml",
+        ".odt",
+        ".ods",
+        ".odp",
+        *PLAIN_TEXT_EXTENSIONS,
+    }
 )
 
 IGNORED_DIR_NAMES: frozenset[str] = frozenset(
@@ -47,6 +82,68 @@ MAX_TEXT_CHUNK_CHARS = 900
 MAX_TABLE_ROWS_PER_CHUNK = 10
 DEFAULT_TOP_K = 6
 
+# Large-folder scalability thresholds (v1.1+)
+FULL_EMBEDDING_PASSAGE_LIMIT = 5000
+RERANK_CANDIDATE_LIMIT = 15
+RACY_MTIME_WINDOW_NS = 2_000_000_000  # 2 seconds (git-style racy timestamp safety)
+
+
+def get_default_app_data_dir() -> Path:
+    """Return the default per-user app data directory (used for settings.json and setup_plan.json)."""
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+    else:
+        base = Path.home() / ".local" / "share"
+
+    data_dir = base / "FileFetch"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return data_dir
+
+
+def get_settings_path() -> Path:
+    """Return the small settings.json pointer file path."""
+    return get_default_app_data_dir() / "settings.json"
+
+
+def get_configured_index_dir() -> Path | None:
+    """Read custom index_dir from settings.json if configured and accessible."""
+    import json
+
+    settings_file = get_settings_path()
+    if not settings_file.is_file():
+        return None
+    try:
+        raw = json.loads(settings_file.read_text(encoding="utf-8"))
+        val = str(raw.get("index_dir", "")).strip()
+        if not val:
+            return None
+        target = Path(val).expanduser().resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    except Exception:
+        return None
+
+
+def save_configured_index_dir(folder: Path) -> Path:
+    """Persist a custom index storage folder in settings.json."""
+    import json
+
+    resolved = Path(folder).expanduser().resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    settings_file = get_settings_path()
+    payload: dict[str, object] = {}
+    if settings_file.is_file():
+        try:
+            payload = json.loads(settings_file.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                payload = {}
+        except Exception:
+            payload = {}
+    payload["index_dir"] = str(resolved)
+    settings_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return resolved
+
 
 def get_data_dir() -> Path:
     """Return the index storage directory, always outside user source folders."""
@@ -59,18 +156,15 @@ def get_data_dir() -> Path:
         data_dir.mkdir(parents=True, exist_ok=True)
         return data_dir
 
-    if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-        base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
-    else:
-        base = Path.home() / ".local" / "share"
+    configured = get_configured_index_dir()
+    if configured is not None:
+        return configured
 
-    data_dir = base / "FileFetch"
-    data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir = get_default_app_data_dir()
 
     # Seamless one-time migration if a previous LocalDocumentQA index exists
     new_db = data_dir / "index.db"
-    legacy_db = base / "LocalDocumentQA" / "index.db"
+    legacy_db = data_dir.parent / "LocalDocumentQA" / "index.db"
     if not new_db.exists() and legacy_db.is_file():
         import shutil
 

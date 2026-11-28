@@ -134,10 +134,11 @@ class OllamaClient:
             "model": chosen_model,
             "messages": messages,
             "stream": True,
+            "keep_alive": "10m",
             "options": {
                 "temperature": 0.1,
-                "num_predict": 450,
-                "num_ctx": 4096,
+                "num_predict": 400,
+                "num_ctx": 3072,
             },
         }
 
@@ -193,10 +194,11 @@ class OllamaClient:
             "model": chosen_model,
             "messages": messages,
             "stream": False,
+            "keep_alive": "10m",
             "options": {
                 "temperature": 0.1,
-                "num_predict": 450,
-                "num_ctx": 4096,
+                "num_predict": 400,
+                "num_ctx": 3072,
             },
         }
 

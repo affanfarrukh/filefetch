@@ -42,7 +42,27 @@ export interface RefreshSummary {
   needs_ocr: number;
   failed: number;
   removed: number;
+  cancelled?: boolean;
   errors: string[];
+}
+
+export interface IndexJobStatus {
+  workspace_id: number;
+  running: boolean;
+  phase: "idle" | "scanning" | "indexing" | "embedding" | "cancelling" | "cancelled" | "done" | "error";
+  scanned: number;
+  total_files: number;
+  indexed: number;
+  unchanged: number;
+  skipped: number;
+  needs_ocr: number;
+  failed: number;
+  removed: number;
+  current_file: string;
+  percent: number;
+  cancelled: boolean;
+  error: string | null;
+  summary: RefreshSummary | null;
 }
 
 export interface SearchResultItem {
@@ -76,6 +96,7 @@ export interface AnswerResponse {
   results: SearchResultItem[];
   notice: string | null;
   hybrid_used?: boolean;
+  hybrid_mode?: "full" | "rerank" | "fts5";
   embedding_model?: string | null;
 }
 
@@ -84,6 +105,7 @@ export interface QueryStreamEvent {
   mode?: "ask" | "search";
   results?: SearchResultItem[];
   hybrid_used?: boolean;
+  hybrid_mode?: "full" | "rerank" | "fts5";
   embedding_model?: string | null;
   text?: string;
   message?: string;
@@ -140,6 +162,33 @@ export interface PullProgressEvent {
   total?: number;
   percent?: number | null;
   error?: string;
+}
+
+export interface DeleteProgressEvent {
+  phase: "preparing" | "deleting_passages" | "deleting_metadata" | "reclaiming" | "done" | "error";
+  deleted_passages: number;
+  total_passages: number;
+  percent: number;
+  message: string;
+  error?: string;
+}
+
+export interface DriveInfo {
+  drive: string;
+  suggested_path: string;
+  free_gb: number;
+  total_gb: number;
+}
+
+export interface StorageStatus {
+  index_dir: string;
+  db_path: string;
+  db_size_mb: number;
+  free_space_gb: number;
+  total_space_gb: number;
+  low_disk_space: boolean;
+  is_custom_location: boolean;
+  drives: DriveInfo[];
 }
 
 declare global {

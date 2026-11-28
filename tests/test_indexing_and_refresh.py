@@ -133,3 +133,33 @@ def test_image_only_pdf_and_corrupt_doc_do_not_block_other_files(
     hits = search_passages(temp_db, ws.id, "BRAVO-2026")
     assert len(hits) == 1
     assert hits[0].filename == "good.txt"
+
+
+def test_fast_rebuild_delete_preserves_surviving_workspaces_and_fts(
+    temp_db: IndexDatabase, tmp_path: Path
+) -> None:
+    keep_dir = tmp_path / "keep_docs"
+    drop_dir = tmp_path / "drop_docs"
+    keep_dir.mkdir()
+    drop_dir.mkdir()
+    (keep_dir / "keep.txt").write_text("Surviving secret token: KEEP-ALPHA-88.\n", encoding="utf-8")
+    (drop_dir / "drop.txt").write_text("Removed token: DROP-OMEGA-99.\n", encoding="utf-8")
+
+    ws_keep = temp_db.create_workspace("KeepWS", str(keep_dir))
+    ws_drop = temp_db.create_workspace("DropWS", str(drop_dir))
+    refresh_workspace(temp_db, ws_keep.id)
+    refresh_workspace(temp_db, ws_drop.id)
+
+    events: list[dict] = []
+    ok = temp_db._rebuild_database_without_workspace(
+        ws_drop.id,
+        lambda phase, msg, pct, d, t: events.append({"phase": phase, "percent": pct}),
+        1,
+    )
+    assert ok is True
+    assert events[-1]["phase"] == "done"
+    assert [w.name for w in temp_db.list_workspaces()] == ["KeepWS"]
+    hits = search_passages(temp_db, ws_keep.id, "KEEP-ALPHA-88")
+    assert len(hits) == 1
+    assert hits[0].filename == "keep.txt"
+

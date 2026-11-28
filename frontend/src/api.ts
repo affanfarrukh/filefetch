@@ -1,10 +1,13 @@
 import type {
   AnswerResponse,
+  DeleteProgressEvent,
   IndexedFileItem,
+  IndexJobStatus,
   PullProgressEvent,
   QueryStreamEvent,
   RefreshSummary,
   SetupStatus,
+  StorageStatus,
   WorkspaceCounts,
   WorkspaceItem,
 } from "./types";
@@ -40,6 +43,40 @@ export async function createWorkspace(
   });
 }
 
+export async function createWorkspaceAsync(
+  name: string,
+  folderPath: string
+): Promise<{ workspace: WorkspaceItem; job: IndexJobStatus }> {
+  return jsonRequest("/api/workspaces/create-async", {
+    method: "POST",
+    body: JSON.stringify({ name, folder_path: folderPath }),
+  });
+}
+
+export async function startRefreshAsyncApi(
+  workspaceId: number,
+  forceFull = false
+): Promise<{ job: IndexJobStatus }> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/refresh/start`, {
+    method: "POST",
+    body: JSON.stringify({ force_full: forceFull }),
+  });
+}
+
+export async function cancelRefreshAsyncApi(
+  workspaceId: number
+): Promise<{ job: IndexJobStatus }> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/refresh/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function fetchIndexStatusApi(
+  workspaceId: number
+): Promise<{ job: IndexJobStatus; workspace: WorkspaceItem }> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/index-status`);
+}
+
 export async function refreshWorkspaceApi(workspaceId: number): Promise<{
   workspace: WorkspaceItem;
   refresh_summary: RefreshSummary;
@@ -57,6 +94,47 @@ export async function fetchWorkspaceFiles(workspaceId: number): Promise<{
 
 export async function deleteWorkspaceApi(workspaceId: number): Promise<void> {
   await jsonRequest(`/api/workspaces/${workspaceId}`, { method: "DELETE" });
+}
+
+export async function deleteWorkspaceStreamApi(
+  workspaceId: number,
+  onProgress: (event: DeleteProgressEvent) => void
+): Promise<void> {
+  const resp = await fetch(`/api/workspaces/${workspaceId}/delete-stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+  });
+  if (!resp.ok || !resp.body) {
+    const data = await resp.json().catch(() => ({}));
+    throw new Error(
+      typeof data?.detail === "string"
+        ? data.detail
+        : `Workspace removal failed (HTTP ${resp.status})`
+    );
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop() ?? "";
+    for (const part of parts) {
+      const line = part.trim();
+      if (!line.startsWith("data:")) continue;
+      const rawJson = line.slice(5).trim();
+      if (!rawJson) continue;
+      const parsed = JSON.parse(rawJson) as DeleteProgressEvent;
+      onProgress(parsed);
+      if (parsed.phase === "error" || parsed.error) {
+        throw new Error(parsed.error || parsed.message || "Workspace removal failed.");
+      }
+    }
+  }
 }
 
 export async function runQueryApi(params: {
@@ -155,6 +233,20 @@ export async function pickFolderNative(
 
 export async function fetchSetupStatus(): Promise<SetupStatus> {
   return jsonRequest("/api/setup/status");
+}
+
+export async function fetchStorageStatusApi(): Promise<StorageStatus> {
+  return jsonRequest("/api/storage/status");
+}
+
+export async function moveStorageApi(
+  targetDir: string,
+  moveExisting = true
+): Promise<{ ok: boolean; message: string; storage: StorageStatus }> {
+  return jsonRequest("/api/storage/move", {
+    method: "POST",
+    body: JSON.stringify({ target_dir: targetDir, move_existing: moveExisting }),
+  });
 }
 
 export async function clearSetupPlanApi(): Promise<void> {
