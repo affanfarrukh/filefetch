@@ -44,6 +44,13 @@ class IndexedFile:
     status_message: str
     passage_count: int
     indexed_at: str
+    doc_date: str | None = None
+    email_sender: str | None = None
+    email_recipient: str | None = None
+    email_subject: str | None = None
+    email_timestamp: str | None = None
+    ocr_confidence: float | None = None
+    ocr_used: bool = False
 
 
 @dataclass(slots=True)
@@ -58,6 +65,28 @@ class RefreshSummary:
     removed: int = 0
     cancelled: bool = False
     errors: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class SearchFilters:
+    """Optional structured filters applied strictly within the active workspace."""
+
+    date_from: str | None = None  # YYYY-MM-DD inclusive
+    date_to: str | None = None  # YYYY-MM-DD inclusive
+    extensions: list[str] | None = None  # e.g. [".pdf", ".msg", ".pst"]
+    folder_prefix: str | None = None  # subfolder prefix inside workspace relative_path
+    sender: str | None = None  # substring match on email_sender / recipient / subject
+    ocr_only: bool = False
+
+    def is_active(self) -> bool:
+        return bool(
+            (self.date_from and self.date_from.strip())
+            or (self.date_to and self.date_to.strip())
+            or (self.extensions and len(self.extensions) > 0)
+            or (self.folder_prefix and self.folder_prefix.strip())
+            or (self.sender and self.sender.strip())
+            or self.ocr_only
+        )
 
 
 @dataclass(slots=True)
@@ -88,3 +117,28 @@ class AnswerResult:
     hybrid_used: bool = False
     hybrid_mode: str = "fts5"  # "full", "rerank", or "fts5"
     embedding_model: str | None = None
+    confidence: str | None = None  # "high", "medium", "low", "unverified"
+    confidence_reason: str | None = None
+    rewritten_query: str | None = None
+
+
+@dataclass(slots=True)
+class ChatSession:
+    id: int
+    workspace_id: int
+    title: str
+    created_at: str
+    updated_at: str
+    message_count: int = 0
+
+
+@dataclass(slots=True)
+class ChatMessage:
+    id: int
+    session_id: int
+    role: str  # "user" or "assistant"
+    content: str
+    mode: str = "ask"
+    status: str | None = None
+    answer_payload: dict[str, Any] | None = None
+    created_at: str = ""

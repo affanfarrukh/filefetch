@@ -10,13 +10,14 @@ APP_NAME = "FileFetch"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 DEFAULT_EMBEDDING_MODELS: tuple[str, ...] = (
+    "bge-m3",
+    "bge-m3:latest",
     "nomic-embed-text",
     "nomic-embed-text:latest",
-    "all-minilm",
-    "all-minilm:latest",
     "mxbai-embed-large",
     "mxbai-embed-large:latest",
-    "bge-m3",
+    "all-minilm",
+    "all-minilm:latest",
     "snowflake-arctic-embed",
 )
 
@@ -36,6 +37,20 @@ PLAIN_TEXT_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
+IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".tif",
+        ".tiff",
+        ".bmp",
+        ".webp",
+    }
+)
+
+EMAIL_EXTENSIONS: frozenset[str] = frozenset({".eml", ".msg", ".pst"})
+
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".pdf",
@@ -51,12 +66,27 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
         ".htm",
         ".xml",
         ".rtf",
-        ".eml",
         ".odt",
         ".ods",
         ".odp",
+        *EMAIL_EXTENSIONS,
+        *IMAGE_EXTENSIONS,
         *PLAIN_TEXT_EXTENSIONS,
     }
+)
+
+OCR_LANGUAGE_CATALOG: tuple[dict[str, str], ...] = (
+    {"code": "eng", "label": "English"},
+    {"code": "hin", "label": "Hindi (हिन्दी)"},
+    {"code": "mar", "label": "Marathi (मराठी)"},
+    {"code": "ben", "label": "Bengali (বাংলা)"},
+    {"code": "tam", "label": "Tamil (தமிழ்)"},
+    {"code": "tel", "label": "Telugu (తెలుగు)"},
+    {"code": "guj", "label": "Gujarati (ગુજરાતી)"},
+    {"code": "kan", "label": "Kannada (ಕನ್ನಡ)"},
+    {"code": "mal", "label": "Malayalam (മലയാളം)"},
+    {"code": "pan", "label": "Punjabi (ਪੰਜਾਬੀ)"},
+    {"code": "urd", "label": "Urdu (اردو)"},
 )
 
 IGNORED_DIR_NAMES: frozenset[str] = frozenset(
@@ -194,6 +224,33 @@ def get_effective_ollama_models_dir() -> Path:
     if env_dir:
         return Path(env_dir).expanduser().resolve()
     return (Path.home() / ".ollama" / "models").resolve()
+
+
+def get_tessdata_dir() -> Path:
+    """Return local directory storing Tesseract .traineddata language packs."""
+    d = get_data_dir() / "tessdata"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_configured_ocr_languages() -> list[str]:
+    """Return user-selected Tesseract OCR language codes (defaults to English + Hindi)."""
+    raw = _read_settings_dict().get("ocr_languages")
+    if isinstance(raw, list):
+        cleaned = [str(x).strip().lower() for x in raw if str(x).strip()]
+        if cleaned:
+            return cleaned
+    return ["eng", "hin"]
+
+
+def save_configured_ocr_languages(languages: list[str]) -> list[str]:
+    """Persist selected OCR language codes in settings.json."""
+    valid = {item["code"] for item in OCR_LANGUAGE_CATALOG}
+    cleaned = [c.strip().lower() for c in languages if c.strip().lower() in valid]
+    if not cleaned:
+        cleaned = ["eng"]
+    _write_settings_dict({"ocr_languages": cleaned})
+    return cleaned
 
 
 def get_data_dir() -> Path:

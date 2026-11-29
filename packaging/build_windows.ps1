@@ -9,6 +9,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $BuildDir = Join-Path $RepoRoot "build"
 $StageDir = Join-Path $BuildDir "stage"
@@ -76,7 +77,7 @@ if ($LASTEXITCODE -ne 0) { throw "Installing requirements-desktop.txt failed wit
 # Remove build-only pip/setuptools/wheel from staged runtime to shrink installer size
 & $EmbedPy -m pip uninstall -y setuptools wheel pip
 # Verify every runtime dependency imports cleanly inside the staged embedded Python
-& $EmbedPy -c "import fastapi, uvicorn, webview, pypdf, pypdfium2, docx, pptx, openpyxl, xlrd, striprtf, olefile, requests; print('STAGED EMBEDDED PYTHON IMPORTS OK')"
+& $EmbedPy -c "import fastapi, uvicorn, webview, pypdf, pypdfium2, docx, pptx, openpyxl, xlrd, striprtf, olefile, PIL, numpy, requests; print('STAGED EMBEDDED PYTHON IMPORTS OK')"
 if ($LASTEXITCODE -ne 0) { throw "Staged embedded Python import verification failed!" }
 
 Write-Host "=== 5. Copying application files into stage ===" -ForegroundColor Cyan

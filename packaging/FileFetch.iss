@@ -2,7 +2,7 @@
 ; Build with: powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
 
 #define MyAppName "FileFetch"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "FileFetch"
 
 [Setup]

@@ -655,3 +655,123 @@ body,
     visibility: hidden;
   }
 }
+
+/* Phase 3: ChatGPT-like multi-turn chat history & in-app preview viewer */
+.chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 175px;
+  overflow-y: auto;
+}
+
+.chat-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 0.81rem;
+  text-align: left;
+  width: 100%;
+}
+
+.chat-item:hover {
+  background: #edf2f7;
+}
+
+.chat-item.active {
+  background: var(--primary-soft);
+  border-color: rgba(31, 78, 121, 0.25);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.chat-item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.chat-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-light);
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: 0.85rem;
+  line-height: 1;
+  border-radius: 4px;
+}
+
+.chat-del-btn:hover {
+  color: var(--err-text);
+  background: var(--err-bg);
+}
+
+.chat-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chat-user-bubble {
+  align-self: flex-end;
+  max-width: 82%;
+  background: var(--primary);
+  color: #ffffff;
+  padding: 10px 14px;
+  border-radius: 14px 14px 4px 14px;
+  font-size: 0.92rem;
+  box-shadow: var(--shadow-sm);
+  white-space: pre-wrap;
+}
+
+.chat-assistant-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.preview-modal {
+  max-width: 960px !important;
+  width: 94vw;
+  max-height: 90vh;
+}
+
+.preview-image-frame {
+  display: flex;
+  justify-content: center;
+  background: #e2e8f0;
+  border-radius: 8px;
+  padding: 12px;
+  overflow: auto;
+  max-height: 62vh;
+}
+
+.preview-image-frame img {
+  max-width: 100%;
+  height: auto;
+  box-shadow: var(--shadow-md);
+  background: #ffffff;
+  border-radius: 4px;
+}
+
+.preview-passage-block {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface);
+}
+
+.preview-passage-block.highlighted {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: 0 0 0 2px rgba(31, 78, 121, 0.14);
+}

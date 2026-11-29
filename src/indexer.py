@@ -13,13 +13,16 @@ from typing import Any, Callable
 from src.config import (
     FULL_EMBEDDING_PASSAGE_LIMIT,
     IGNORED_DIR_NAMES,
+    IMAGE_EXTENSIONS,
     RACY_MTIME_WINDOW_NS,
     SUPPORTED_EXTENSIONS,
 )
 from src.database import IndexDatabase
 from src.embeddings import index_workspace_embeddings
 from src.extractors import extract_file
+from src.metadata_extractor import summarize_file_metadata
 from src.models import ExtractionOutcome, IndexedFile, RefreshSummary
+from src.ocr import extract_image_with_ocr, extract_pdf_with_ocr
 
 
 def _norm_key(path_str: str) -> str:
@@ -290,6 +293,12 @@ def refresh_workspace(
                         summary.unchanged += 1
                         bump_existing_status(existing)
                     elif outcome is not None:
+                        indexed_passages = outcome.passages if outcome.status == "indexed" else []
+                        file_meta = (
+                            summarize_file_metadata(indexed_passages)
+                            if outcome.status == "indexed" and indexed_passages
+                            else {}
+                        )
                         db.upsert_file_and_passages(
                             workspace_id=workspace_id,
                             file_path=resolved_str,
@@ -301,7 +310,14 @@ def refresh_workspace(
                             content_hash=content_hash,
                             status=outcome.status,
                             status_message=outcome.message,
-                            passages=outcome.passages if outcome.status == "indexed" else [],
+                            passages=indexed_passages,
+                            doc_date=file_meta.get("doc_date"),
+                            email_sender=file_meta.get("email_sender"),
+                            email_recipient=file_meta.get("email_recipient"),
+                            email_subject=file_meta.get("email_subject"),
+                            email_timestamp=file_meta.get("email_timestamp"),
+                            ocr_confidence=file_meta.get("ocr_confidence"),
+                            ocr_used=bool(file_meta.get("ocr_used", False)),
                         )
                         if outcome.status == "indexed":
                             summary.indexed += 1
@@ -336,3 +352,240 @@ def refresh_workspace(
     db.update_workspace_last_indexed(workspace_id)
     emit("done", "", total_files)
     return summary
+
+
+def run_workspace_ocr(
+    db: IndexDatabase,
+    workspace_id: int,
+    *,
+    languages: list[str] | None = None,
+    ollama_client: Any = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Resumable offline OCR queue for all needs_ocr PDFs and images in a workspace.
+
+    Each file is committed to SQLite immediately upon completion so stopping or closing
+    the app mid-batch resumes cleanly from the remaining needs_ocr files next time.
+    """
+    ws = db.get_workspace(workspace_id)
+    if ws is None:
+        raise ValueError(f"Workspace {workspace_id} not found.")
+
+    queue = db.list_files_needing_ocr(workspace_id)
+    total = len(queue)
+    processed = 0
+    indexed = 0
+    skipped = 0
+    failed = 0
+    cancelled = False
+    errors: list[str] = []
+
+    def emit(
+        phase: str,
+        current_file: str = "",
+        detail: str = "",
+        done_count: int | None = None,
+    ) -> None:
+        if on_progress is None:
+            return
+        cur = processed if done_count is None else done_count
+        pct = round((cur / total) * 100.0, 1) if total > 0 else 100.0
+        on_progress(
+            {
+                "workspace_id": workspace_id,
+                "phase": phase,
+                "processed": cur,
+                "total_files": total,
+                "indexed": indexed,
+                "skipped": skipped,
+                "failed": failed,
+                "current_file": current_file,
+                "detail": detail,
+                "percent": min(100.0, pct),
+                "cancelled": cancelled,
+            }
+        )
+
+    if total == 0:
+        emit("done", "", "No files need OCR in this workspace.", 0)
+        return {
+            "workspace_id": workspace_id,
+            "total_files": 0,
+            "processed": 0,
+            "indexed": 0,
+            "skipped": 0,
+            "failed": 0,
+            "cancelled": False,
+            "errors": [],
+        }
+
+    emit("running", "", f"Starting offline OCR for {total} file(s)...", 0)
+
+    for rec in queue:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            emit("cancelled", rec.relative_path, "OCR paused by user (progress saved).")
+            break
+
+        file_path = Path(rec.file_path)
+        ext = rec.extension.lower()
+        emit("running", rec.relative_path, f"Running offline OCR on {rec.filename}...")
+
+        if not file_path.is_file():
+            failed += 1
+            processed += 1
+            msg = "File not found on disk during OCR."
+            errors.append(f"{rec.relative_path}: {msg}")
+            db.upsert_file_and_passages(
+                workspace_id=workspace_id,
+                file_path=rec.file_path,
+                relative_path=rec.relative_path,
+                filename=rec.filename,
+                extension=rec.extension,
+                size_bytes=rec.size_bytes,
+                mtime_ns=rec.mtime_ns,
+                content_hash=rec.content_hash,
+                status="failed",
+                status_message=msg,
+                passages=[],
+            )
+            emit("running", rec.relative_path, msg)
+            continue
+
+        if ext == ".pdf":
+            def _on_page(page_num: int, total_pages: int) -> None:
+                emit(
+                    "running",
+                    rec.relative_path,
+                    f"OCR {rec.filename} — Page {page_num} of {total_pages}",
+                )
+
+            outcome = extract_pdf_with_ocr(file_path, languages=languages, on_page=_on_page)
+        elif ext in IMAGE_EXTENSIONS:
+            outcome = extract_image_with_ocr(file_path, languages=languages)
+        else:
+            skipped += 1
+            processed += 1
+            continue
+
+        indexed_passages = outcome.passages if outcome.status == "indexed" else []
+        file_meta = (
+            summarize_file_metadata(indexed_passages)
+            if outcome.status == "indexed" and indexed_passages
+            else {}
+        )
+
+        # Refresh stat/hash from disk if readable so stat-first skip keeps OCR results on next refresh
+        size_bytes = rec.size_bytes
+        mtime_ns = rec.mtime_ns
+        content_hash = rec.content_hash
+        try:
+            st = file_path.stat()
+            size_bytes = int(st.st_size)
+            mtime_ns = int(st.st_mtime_ns)
+            if not content_hash:
+                content_hash = _sha256_file(file_path)
+        except OSError:
+            pass
+
+        db.upsert_file_and_passages(
+            workspace_id=workspace_id,
+            file_path=rec.file_path,
+            relative_path=rec.relative_path,
+            filename=rec.filename,
+            extension=rec.extension,
+            size_bytes=size_bytes,
+            mtime_ns=mtime_ns,
+            content_hash=content_hash,
+            status=outcome.status,
+            status_message=outcome.message,
+            passages=indexed_passages,
+            doc_date=file_meta.get("doc_date"),
+            email_sender=file_meta.get("email_sender"),
+            email_recipient=file_meta.get("email_recipient"),
+            email_subject=file_meta.get("email_subject"),
+            email_timestamp=file_meta.get("email_timestamp"),
+            ocr_confidence=file_meta.get("ocr_confidence"),
+            ocr_used=bool(file_meta.get("ocr_used", outcome.status == "indexed")),
+        )
+
+        processed += 1
+        if outcome.status == "indexed":
+            indexed += 1
+        elif outcome.status in ("skipped", "needs_ocr"):
+            skipped += 1
+        else:
+            failed += 1
+            errors.append(f"{rec.relative_path}: {outcome.message}")
+
+        emit("running", rec.relative_path, outcome.message)
+
+    if not cancelled and indexed > 0 and ollama_client is not None:
+        total_passages = db.get_passage_count(workspace_id)
+        if 0 < total_passages <= FULL_EMBEDDING_PASSAGE_LIMIT:
+            emit("embedding", "", "Updating local search embeddings for OCR text...")
+            try:
+                index_workspace_embeddings(db, workspace_id, ollama_client)
+            except Exception:
+                pass
+
+    if not cancelled:
+        db.update_workspace_last_indexed(workspace_id)
+        emit(
+            "done",
+            "",
+            f"OCR complete: {indexed} indexed, {skipped} skipped, {failed} failed.",
+            processed,
+        )
+
+    return {
+        "workspace_id": workspace_id,
+        "total_files": total,
+        "processed": processed,
+        "indexed": indexed,
+        "skipped": skipped,
+        "failed": failed,
+        "cancelled": cancelled,
+        "errors": errors,
+    }
+
+
+def run_workspace_embeddings(
+    db: IndexDatabase,
+    workspace_id: int,
+    ollama_client: Any,
+    *,
+    embed_model: str | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Resumable background builder for a workspace's memory-mapped semantic vector index."""
+    ws = db.get_workspace(workspace_id)
+    if ws is None:
+        raise ValueError(f"Workspace {workspace_id} not found.")
+
+    detect_fn = getattr(ollama_client, "detect_embedding_model", None)
+    model = (embed_model or "").strip() or (detect_fn() if detect_fn else None)
+    if not model:
+        raise RuntimeError(
+            "No local embedding model found in Ollama. Download bge-m3 (multilingual) or nomic-embed-text in Setup & Models."
+        )
+
+    embedded = index_workspace_embeddings(
+        db,
+        workspace_id,
+        ollama_client,
+        embed_model=model,
+        on_progress=on_progress,
+        cancel_event=cancel_event,
+    )
+    cancelled = bool(cancel_event is not None and cancel_event.is_set())
+    return {
+        "workspace_id": workspace_id,
+        "model_name": model,
+        "embedded": embedded,
+        "total_passages": db.get_passage_count(workspace_id),
+        "embedded_passages": db.get_embedding_count(workspace_id, model),
+        "cancelled": cancelled,
+    }

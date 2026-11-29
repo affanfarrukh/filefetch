@@ -10,7 +10,8 @@ from typing import Any, Callable
 from src.config import DEFAULT_TOP_K, FULL_EMBEDDING_PASSAGE_LIMIT, RERANK_CANDIDATE_LIMIT
 from src.database import IndexDatabase
 from src.embeddings import rerank_candidates_semantically, semantic_search_passages
-from src.models import SearchResult
+from src.models import SearchFilters, SearchResult
+from src.vector_store import MMapVectorStore
 
 STOPWORDS: frozenset[str] = frozenset(
     {
@@ -30,7 +31,8 @@ STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*")
+_WORD_CHAR = r"[\w\u0900-\u0D7F\u0600-\u06FF]"
+_TOKEN_RE = re.compile(rf"{_WORD_CHAR}+(?:[-_.]{_WORD_CHAR}+)*", flags=re.UNICODE)
 _IDENTIFIER_RE = re.compile(r"(?:[-_.]|\d)")
 _OVERVIEW_QUERY_RE = re.compile(
     r"\b(summarize|summary|overview|what\s+does\s+this|what\s+is\s+this\s+(?:app|application|project|folder|workspace|repo|system|product)|describe\s+this|tell\s+me\s+about\s+this)\b",
@@ -162,19 +164,31 @@ def search_passages(
     ollama_client: Any = None,
     embed_model: str | None = None,
     on_status: Callable[[str], None] | None = None,
+    filters: SearchFilters | None = None,
 ) -> list[SearchResult]:
-    """Search passages strictly within workspace_id using Hybrid FTS5 + optional local embeddings."""
+    """Search passages strictly within workspace_id using Hybrid FTS5 + memory-mapped vectors + filters."""
     parsed = parse_query(query)
     if not parsed.content_tokens and not parsed.phrases:
         return []
     if on_status is not None:
         on_status("Searching indexed files for matching passages...")
 
-    candidate_limit = max(top_k * 8, 40)
+    allowed_ids: set[int] | None = None
+    if filters is not None and filters.is_active():
+        allowed_ids = db.list_filtered_passage_ids(workspace_id, filters)
+        if not allowed_ids:
+            return []
+
+    candidate_limit = max(top_k * 16, 120) if allowed_ids is not None else max(top_k * 8, 40)
     exact_scores: dict[int, float] = {}
     std_scores: dict[int, float] = {}
 
-    # 1. Exact FTS5 table (preserves '-', '_', '.' inside tokens like DOC-104, delivery_status, budget.xlsx)
+    def _matched_count(scores_map: dict[int, float]) -> int:
+        if allowed_ids is None:
+            return len(scores_map)
+        return sum(1 for pid in scores_map if pid in allowed_ids)
+
+    # 1. Exact FTS5 table — AND-first for 20 GB speed; only fall back to OR when AND has too few hits
     exact_parts: list[str] = [_fts_quote(p) for p in parsed.phrases]
     exact_parts.extend(_fts_quote(t) for t in parsed.content_tokens)
 
@@ -184,12 +198,13 @@ def search_passages(
                 db, "passages_fts_exact", " AND ".join(exact_parts), workspace_id, candidate_limit
             ).items():
                 exact_scores[pid] = max(exact_scores.get(pid, 0.0), sc * 2.0 + 5.0)
-        for pid, sc in _run_fts_query(
-            db, "passages_fts_exact", " OR ".join(exact_parts), workspace_id, candidate_limit
-        ).items():
-            exact_scores[pid] = max(exact_scores.get(pid, 0.0), sc)
+        if len(exact_parts) == 1 or _matched_count(exact_scores) < top_k * 2:
+            for pid, sc in _run_fts_query(
+                db, "passages_fts_exact", " OR ".join(exact_parts), workspace_id, candidate_limit
+            ).items():
+                exact_scores[pid] = max(exact_scores.get(pid, 0.0), sc)
 
-    # 2. Standard FTS5 table (natural language & split subwords)
+    # 2. Standard FTS5 table (natural language, Unicode/Indic words, split subwords) — AND-first
     std_parts: list[str] = [_fts_quote(p) for p in parsed.phrases]
     std_parts.extend(_fts_quote(t) for t in parsed.subword_tokens)
     if std_parts:
@@ -198,10 +213,17 @@ def search_passages(
                 db, "passages_fts", " AND ".join(std_parts), workspace_id, candidate_limit
             ).items():
                 std_scores[pid] = max(std_scores.get(pid, 0.0), sc * 1.6 + 3.0)
-        for pid, sc in _run_fts_query(
-            db, "passages_fts", " OR ".join(std_parts), workspace_id, candidate_limit
-        ).items():
-            std_scores[pid] = max(std_scores.get(pid, 0.0), sc)
+        combined_so_far = set(exact_scores.keys()) | set(std_scores.keys())
+        hit_cnt = (
+            len(combined_so_far)
+            if allowed_ids is None
+            else sum(1 for pid in combined_so_far if pid in allowed_ids)
+        )
+        if len(std_parts) == 1 or hit_cnt < top_k * 3:
+            for pid, sc in _run_fts_query(
+                db, "passages_fts", " OR ".join(std_parts), workspace_id, candidate_limit
+            ).items():
+                std_scores[pid] = max(std_scores.get(pid, 0.0), sc)
 
     candidate_ids: set[int] = set(exact_scores.keys()) | set(std_scores.keys())
     overview_boosts: dict[int, float] = {}
@@ -283,25 +305,42 @@ def search_passages(
                     candidate_ids.add(int(r["id"]))
 
     # 3b. Optional local semantic vector retrieval (strictly scoped to workspace_id).
-    # Small/medium workspaces (<= FULL_EMBEDDING_PASSAGE_LIMIT) use full-corpus embeddings;
-    # huge workspaces (> 5,000 passages, e.g. 10 GB folders) use fast two-stage reranking below.
+    # Uses full-corpus MMapVectorStore whenever populated (even for 20 GB workspaces!) or
+    # when workspace <= FULL_EMBEDDING_PASSAGE_LIMIT; otherwise uses fast two-stage reranking.
     semantic_scores: dict[int, float] = {}
     use_two_stage_rerank = False
     if ollama_client is not None:
+        resolved_embed_model = (embed_model or "").strip()
+        if not resolved_embed_model:
+            detect_fn = getattr(ollama_client, "detect_embedding_model", None)
+            if detect_fn is not None:
+                try:
+                    resolved_embed_model = detect_fn() or ""
+                except Exception:
+                    resolved_embed_model = ""
+
+        mmap_ready = bool(
+            resolved_embed_model
+            and MMapVectorStore(db.db_path, workspace_id, resolved_embed_model).get_stats()["ready"]
+        )
         ws_passage_count = db.get_passage_count(workspace_id)
-        if ws_passage_count <= FULL_EMBEDDING_PASSAGE_LIMIT:
+        if mmap_ready or ws_passage_count <= FULL_EMBEDDING_PASSAGE_LIMIT:
             sem_map, _used_embed = semantic_search_passages(
                 db,
                 workspace_id,
                 parsed.raw,
                 ollama_client,
-                embed_model=embed_model,
+                embed_model=resolved_embed_model or None,
                 limit=candidate_limit,
+                allowed_passage_ids=allowed_ids,
             )
             semantic_scores = sem_map
             candidate_ids.update(semantic_scores.keys())
         else:
             use_two_stage_rerank = True
+
+    if allowed_ids is not None:
+        candidate_ids &= allowed_ids
 
     if not candidate_ids:
         return []

@@ -1,21 +1,58 @@
 import type {
   AnswerResponse,
+  AutoSyncStatus,
+  BackupEntry,
+  ChatMessageItem,
+  ChatSessionItem,
+  CompareResponse,
+  DashboardData,
+  DecisionsResponse,
   DeleteProgressEvent,
+  DuplicatesResponse,
+  FilePreviewPayload,
   IndexedFileItem,
   IndexJobStatus,
+  OcrJobStatus,
+  OcrStatus,
   PullProgressEvent,
   QueryStreamEvent,
   RefreshSummary,
+  SearchFilters,
+  SecurityStatus,
   SetupStatus,
   StorageStatus,
+  TimelineResponse,
+  VectorJobStatus,
+  VectorStoreStats,
+  VoiceStatus,
   WorkspaceCounts,
+  WorkspaceFilterOptions,
   WorkspaceItem,
 } from "./types";
 
+let _sessionLockToken: string | null = null;
+
+export function setSessionLockToken(token: string | null): void {
+  _sessionLockToken = token;
+}
+
+export function getSessionLockToken(): string | null {
+  return _sessionLockToken;
+}
+
+function authHeaders(extra?: HeadersInit): HeadersInit {
+  const base: Record<string, string> = { "Content-Type": "application/json" };
+  if (_sessionLockToken) {
+    base["X-FileFetch-Token"] = _sessionLockToken;
+  }
+  if (!extra) return base;
+  return { ...base, ...(extra as Record<string, string>) };
+}
+
 async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
     ...init,
+    headers: authHeaders(init?.headers),
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
@@ -143,6 +180,8 @@ export async function runQueryApi(params: {
   mode: "ask" | "search";
   model_name: string;
   top_k: number;
+  filters?: SearchFilters | null;
+  session_id?: number | null;
 }): Promise<AnswerResponse> {
   return jsonRequest("/api/query", {
     method: "POST",
@@ -157,12 +196,14 @@ export async function runQueryStreamApi(
     mode: "ask" | "search";
     model_name: string;
     top_k: number;
+    filters?: SearchFilters | null;
+    session_id?: number | null;
   },
   onEvent: (event: QueryStreamEvent) => void
 ): Promise<void> {
   const resp = await fetch("/api/query/stream", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders(),
     body: JSON.stringify(params),
   });
   if (!resp.ok || !resp.body) {
@@ -355,4 +396,333 @@ export async function pullModelStreamApi(
       }
     }
   }
+}
+
+export async function fetchOcrStatusApi(): Promise<OcrStatus> {
+  return jsonRequest("/api/ocr/status");
+}
+
+export async function saveOcrLanguagesApi(
+  languages: string[]
+): Promise<{ ok: boolean; selected_languages: string[]; ocr: OcrStatus }> {
+  return jsonRequest("/api/ocr/languages", {
+    method: "POST",
+    body: JSON.stringify({ languages }),
+  });
+}
+
+export async function installOcrStreamApi(
+  languages: string[],
+  onProgress: (event: PullProgressEvent) => void
+): Promise<void> {
+  const resp = await fetch("/api/ocr/install-stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ languages }),
+  });
+  if (!resp.ok || !resp.body) {
+    const data = await resp.json().catch(() => ({}));
+    throw new Error(
+      typeof data?.detail === "string"
+        ? data.detail
+        : `OCR setup failed (HTTP ${resp.status})`
+    );
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop() ?? "";
+    for (const part of parts) {
+      const line = part.trim();
+      if (!line.startsWith("data:")) continue;
+      const rawJson = line.slice(5).trim();
+      if (!rawJson) continue;
+      const parsed = JSON.parse(rawJson) as PullProgressEvent;
+      onProgress(parsed);
+      if (parsed.error) {
+        throw new Error(parsed.error);
+      }
+    }
+  }
+}
+
+export async function startWorkspaceOcrApi(
+  workspaceId: number,
+  languages?: string[]
+): Promise<{ job: OcrJobStatus }> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/ocr/start`, {
+    method: "POST",
+    body: JSON.stringify({ languages: languages ?? null }),
+  });
+}
+
+export async function cancelWorkspaceOcrApi(
+  workspaceId: number
+): Promise<{ job: OcrJobStatus }> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/ocr/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function fetchWorkspaceOcrStatusApi(
+  workspaceId: number
+): Promise<{ job: OcrJobStatus; workspace: WorkspaceItem }> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/ocr-status`);
+}
+
+export async function fetchFilterOptionsApi(
+  workspaceId: number
+): Promise<WorkspaceFilterOptions> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/filter-options`);
+}
+
+export async function fetchVectorStatusApi(
+  workspaceId: number
+): Promise<{ job: VectorJobStatus; stats: VectorStoreStats }> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/vectors/status`);
+}
+
+export async function startVectorBuildApi(
+  workspaceId: number,
+  embedModel?: string
+): Promise<{ job: VectorJobStatus }> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/vectors/start`, {
+    method: "POST",
+    body: JSON.stringify({ embed_model: embedModel ?? null }),
+  });
+}
+
+export async function cancelVectorBuildApi(
+  workspaceId: number
+): Promise<{ job: VectorJobStatus }> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/vectors/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function fetchChatSessionsApi(
+  workspaceId: number
+): Promise<ChatSessionItem[]> {
+  const data = await jsonRequest<{ sessions: ChatSessionItem[] }>(
+    `/api/workspaces/${workspaceId}/chats`
+  );
+  return data.sessions;
+}
+
+export async function createChatSessionApi(
+  workspaceId: number,
+  title = "New Chat"
+): Promise<ChatSessionItem> {
+  const data = await jsonRequest<{ session: ChatSessionItem }>(
+    `/api/workspaces/${workspaceId}/chats`,
+    {
+      method: "POST",
+      body: JSON.stringify({ title }),
+    }
+  );
+  return data.session;
+}
+
+export async function fetchChatDetailApi(
+  sessionId: number
+): Promise<{ session: ChatSessionItem; messages: ChatMessageItem[] }> {
+  return jsonRequest(`/api/chats/${sessionId}`);
+}
+
+export async function deleteChatSessionApi(sessionId: number): Promise<void> {
+  await jsonRequest(`/api/chats/${sessionId}`, { method: "DELETE" });
+}
+
+export async function fetchFilePreviewApi(
+  workspaceId: number,
+  filePath: string,
+  options?: { passageId?: number; page?: number }
+): Promise<FilePreviewPayload> {
+  const params = new URLSearchParams({ file_path: filePath });
+  if (options?.passageId !== undefined) params.set("passage_id", String(options.passageId));
+  if (options?.page !== undefined) params.set("page", String(options.page));
+  return jsonRequest(`/api/workspaces/${workspaceId}/preview/file?${params.toString()}`);
+}
+
+export function getPdfPagePreviewUrl(
+  workspaceId: number,
+  filePath: string,
+  page: number
+): string {
+  const params = new URLSearchParams({ file_path: filePath, page: String(page) });
+  if (_sessionLockToken) params.set("token", _sessionLockToken);
+  return `/api/workspaces/${workspaceId}/preview/pdf-page?${params.toString()}`;
+}
+
+export function getImagePreviewUrl(
+  workspaceId: number,
+  filePath: string,
+  page: number
+): string {
+  const params = new URLSearchParams({ file_path: filePath, page: String(page) });
+  if (_sessionLockToken) params.set("token", _sessionLockToken);
+  return `/api/workspaces/${workspaceId}/preview/image?${params.toString()}`;
+}
+
+export async function fetchTimelineApi(
+  workspaceId: number,
+  options?: { topic?: string; dateFrom?: string; dateTo?: string; limit?: number }
+): Promise<TimelineResponse> {
+  const params = new URLSearchParams();
+  if (options?.topic?.trim()) params.set("topic", options.topic.trim());
+  if (options?.dateFrom?.trim()) params.set("date_from", options.dateFrom.trim());
+  if (options?.dateTo?.trim()) params.set("date_to", options.dateTo.trim());
+  if (options?.limit) params.set("limit", String(options.limit));
+  const qs = params.toString();
+  return jsonRequest(`/api/workspaces/${workspaceId}/intelligence/timeline${qs ? `?${qs}` : ""}`);
+}
+
+export async function compareFilesApi(
+  workspaceId: number,
+  payload: { file_id_a: number; file_id_b: number; focus_topic?: string; model_name?: string }
+): Promise<CompareResponse> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/intelligence/compare`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchDuplicatesApi(workspaceId: number): Promise<DuplicatesResponse> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/intelligence/duplicates`);
+}
+
+export async function fetchDecisionsApi(
+  workspaceId: number,
+  options?: { topic?: string; limit?: number }
+): Promise<DecisionsResponse> {
+  const params = new URLSearchParams();
+  if (options?.topic?.trim()) params.set("topic", options.topic.trim());
+  if (options?.limit) params.set("limit", String(options.limit));
+  const qs = params.toString();
+  return jsonRequest(`/api/workspaces/${workspaceId}/intelligence/decisions${qs ? `?${qs}` : ""}`);
+}
+
+export async function fetchDashboardApi(workspaceId: number): Promise<DashboardData> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/dashboard`);
+}
+
+export async function configureAutoSyncApi(
+  workspaceId: number,
+  enabled: boolean,
+  intervalSeconds = 30
+): Promise<AutoSyncStatus> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/auto-sync`, {
+    method: "POST",
+    body: JSON.stringify({ enabled, interval_seconds: intervalSeconds }),
+  });
+}
+
+export async function checkAutoSyncNowApi(
+  workspaceId: number
+): Promise<AutoSyncStatus & { triggered: boolean }> {
+  return jsonRequest(`/api/workspaces/${workspaceId}/auto-sync/check-now`, { method: "POST" });
+}
+
+export async function fetchSecurityStatusApi(): Promise<SecurityStatus> {
+  return jsonRequest("/api/security/status");
+}
+
+export async function setPasswordApi(
+  newPassword: string,
+  currentPassword?: string
+): Promise<{ ok: boolean; token: string; security: SecurityStatus }> {
+  return jsonRequest("/api/security/set-password", {
+    method: "POST",
+    body: JSON.stringify({ new_password: newPassword, current_password: currentPassword || null }),
+  });
+}
+
+export async function unlockAppApi(
+  password: string
+): Promise<{ ok: boolean; token: string; security: SecurityStatus }> {
+  return jsonRequest("/api/security/unlock", {
+    method: "POST",
+    body: JSON.stringify({ password }),
+  });
+}
+
+export async function lockAppApi(): Promise<{ ok: boolean; security: SecurityStatus }> {
+  return jsonRequest("/api/security/lock", { method: "POST" });
+}
+
+export async function disablePasswordApi(
+  currentPassword: string
+): Promise<{ ok: boolean; security: SecurityStatus }> {
+  return jsonRequest("/api/security/disable", {
+    method: "POST",
+    body: JSON.stringify({ current_password: currentPassword }),
+  });
+}
+
+export async function exportBackupApi(
+  targetDir?: string,
+  filename?: string
+): Promise<{ ok: boolean; backup_path: string; filename: string; size_mb: number }> {
+  return jsonRequest("/api/backup/export", {
+    method: "POST",
+    body: JSON.stringify({ target_dir: targetDir || null, filename: filename || null }),
+  });
+}
+
+export async function listBackupsApi(
+  folder?: string
+): Promise<{ folder: string; backups: BackupEntry[] }> {
+  const qs = folder?.trim() ? `?folder=${encodeURIComponent(folder.trim())}` : "";
+  return jsonRequest(`/api/backup/list${qs}`);
+}
+
+export async function restoreBackupApi(
+  backupPath: string
+): Promise<{ ok: boolean; restored_from: string; workspace_count: number }> {
+  return jsonRequest("/api/backup/restore", {
+    method: "POST",
+    body: JSON.stringify({ backup_path: backupPath }),
+  });
+}
+
+export async function fetchVoiceStatusApi(): Promise<VoiceStatus> {
+  return jsonRequest("/api/voice/status");
+}
+
+export async function transcribeVoiceApi(
+  audioWavBase64: string,
+  language: "auto" | "en" | "hi" = "auto"
+): Promise<{ ok: boolean; text: string; language: string; engine: string }> {
+  return jsonRequest("/api/voice/transcribe", {
+    method: "POST",
+    body: JSON.stringify({ audio_wav_base64: audioWavBase64, language }),
+  });
+}
+
+export async function synthesizeSpeechBlobApi(
+  text: string,
+  language: "auto" | "en" | "hi" = "auto",
+  rate = 0
+): Promise<Blob> {
+  const resp = await fetch("/api/voice/speak", {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ text, language, rate }),
+  });
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({}));
+    throw new Error(
+      typeof data?.detail === "string"
+        ? data.detail
+        : `Speech synthesis failed (HTTP ${resp.status})`
+    );
+  }
+  return await resp.blob();
 }

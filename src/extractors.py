@@ -14,7 +14,12 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from src.config import MAX_TABLE_ROWS_PER_CHUNK, MAX_TEXT_CHUNK_CHARS, PLAIN_TEXT_EXTENSIONS
+from src.config import (
+    IMAGE_EXTENSIONS,
+    MAX_TABLE_ROWS_PER_CHUNK,
+    MAX_TEXT_CHUNK_CHARS,
+    PLAIN_TEXT_EXTENSIONS,
+)
 from src.models import ExtractedPassage, ExtractionOutcome
 
 # PDFium C library is not thread-safe across concurrent document loads in-process
@@ -2737,6 +2742,28 @@ def extract_doc(path: Path) -> ExtractionOutcome:
                 pass
 
 
+def extract_image_stub(path: Path) -> ExtractionOutcome:
+    """Validate an image file during fast-lane indexing and queue it for local offline OCR."""
+    from PIL import Image
+
+    try:
+        if path.stat().st_size == 0:
+            return ExtractionOutcome(status="skipped", passages=[], message="Image file is empty.")
+        with Image.open(str(path)) as img:
+            img.verify()
+        return ExtractionOutcome(
+            status="needs_ocr",
+            passages=[],
+            message="Image file queued for offline OCR.",
+        )
+    except Exception as exc:
+        return ExtractionOutcome(
+            status="failed",
+            passages=[],
+            message=f"Failed to read image ({type(exc).__name__}: {exc})",
+        )
+
+
 def extract_file(path: Path) -> ExtractionOutcome:
     """Dispatch extraction by file extension without modifying the source file."""
     ext = path.suffix.lower()
@@ -2764,12 +2791,22 @@ def extract_file(path: Path) -> ExtractionOutcome:
         return extract_rtf(path)
     if ext == ".eml":
         return extract_eml(path)
+    if ext == ".msg":
+        from src.pst_parser import extract_msg
+
+        return extract_msg(path)
+    if ext == ".pst":
+        from src.pst_parser import extract_pst
+
+        return extract_pst(path)
     if ext == ".odt":
         return extract_odt(path)
     if ext == ".ods":
         return extract_ods(path)
     if ext == ".odp":
         return extract_odp(path)
+    if ext in IMAGE_EXTENSIONS:
+        return extract_image_stub(path)
     if ext in PLAIN_TEXT_EXTENSIONS:
         return extract_text_or_markdown(path)
     return ExtractionOutcome(status="skipped", message=f"Unsupported file type ({ext or 'no extension'}).")

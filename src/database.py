@@ -11,7 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from src.models import ExtractedPassage, IndexedFile, Workspace
+from src.models import ChatMessage, ChatSession, ExtractedPassage, IndexedFile, SearchFilters, Workspace
+from src.vector_store import delete_workspace_vector_store
 
 
 def utc_now_iso() -> str:
@@ -59,6 +60,13 @@ class IndexDatabase:
                     status_message TEXT NOT NULL DEFAULT '',
                     passage_count INTEGER NOT NULL DEFAULT 0,
                     indexed_at TEXT NOT NULL,
+                    doc_date TEXT,
+                    email_sender TEXT,
+                    email_recipient TEXT,
+                    email_subject TEXT,
+                    email_timestamp TEXT,
+                    ocr_confidence REAL,
+                    ocr_used INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(workspace_id, file_path)
                 );
 
@@ -109,8 +117,53 @@ class IndexDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_embeddings_workspace_model
                     ON passage_embeddings(workspace_id, model_name);
+
+                CREATE TABLE IF NOT EXISTS chat_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chat_sessions_workspace
+                    ON chat_sessions(workspace_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'ask',
+                    status TEXT,
+                    answer_json TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_session
+                    ON chat_messages(session_id, id ASC);
                 """
             )
+            # Safe additive migrations for existing v1.x databases
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(files)").fetchall()
+            }
+            migrations = (
+                ("doc_date", "TEXT"),
+                ("email_sender", "TEXT"),
+                ("email_recipient", "TEXT"),
+                ("email_subject", "TEXT"),
+                ("email_timestamp", "TEXT"),
+                ("ocr_confidence", "REAL"),
+                ("ocr_used", "INTEGER NOT NULL DEFAULT 0"),
+            )
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE files ADD COLUMN {col_name} {col_def};")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_files_doc_date ON files(workspace_id, doc_date);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_files_email_sender ON files(workspace_id, email_sender);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_files_ocr_used ON files(workspace_id, ocr_used);")
 
     # --- Workspace CRUD ---
 
@@ -299,14 +352,18 @@ class IndexDatabase:
                     # 2. Surviving files
                     file_rows = src_conn.execute(
                         "SELECT id, workspace_id, file_path, relative_path, filename, extension, "
-                        "size_bytes, mtime_ns, content_hash, status, status_message, passage_count, indexed_at "
+                        "size_bytes, mtime_ns, content_hash, status, status_message, passage_count, indexed_at, "
+                        "doc_date, email_sender, email_recipient, email_subject, email_timestamp, "
+                        "ocr_confidence, ocr_used "
                         "FROM files WHERE workspace_id != ?",
                         (excluded_workspace_id,),
                     ).fetchall()
                     dst_conn.executemany(
                         "INSERT INTO files (id, workspace_id, file_path, relative_path, filename, extension, "
-                        "size_bytes, mtime_ns, content_hash, status, status_message, passage_count, indexed_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "size_bytes, mtime_ns, content_hash, status, status_message, passage_count, indexed_at, "
+                        "doc_date, email_sender, email_recipient, email_subject, email_timestamp, "
+                        "ocr_confidence, ocr_used) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         [tuple(r) for r in file_rows],
                     )
                     emit(
@@ -369,6 +426,35 @@ class IndexDatabase:
                             "VALUES (?, ?, ?, ?, ?, ?)",
                             [tuple(r) for r in ebatch],
                         )
+
+                    # 5. Surviving chat sessions & messages (if tables existed)
+                    try:
+                        sess_rows = src_conn.execute(
+                            "SELECT id, workspace_id, title, created_at, updated_at "
+                            "FROM chat_sessions WHERE workspace_id != ?",
+                            (excluded_workspace_id,),
+                        ).fetchall()
+                        if sess_rows:
+                            dst_conn.executemany(
+                                "INSERT INTO chat_sessions (id, workspace_id, title, created_at, updated_at) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                [tuple(r) for r in sess_rows],
+                            )
+                            s_ids = [int(r["id"]) for r in sess_rows]
+                            s_ph = ",".join("?" for _ in s_ids)
+                            msg_rows = src_conn.execute(
+                                f"SELECT id, session_id, role, content, mode, status, answer_json, created_at "
+                                f"FROM chat_messages WHERE session_id IN ({s_ph})",
+                                s_ids,
+                            ).fetchall()
+                            if msg_rows:
+                                dst_conn.executemany(
+                                    "INSERT INTO chat_messages (id, session_id, role, content, mode, status, answer_json, created_at) "
+                                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                    [tuple(r) for r in msg_rows],
+                                )
+                    except sqlite3.OperationalError:
+                        pass
                     dst_conn.execute("PRAGMA foreign_keys = ON;")
 
                 dst_conn.isolation_level = None
@@ -485,6 +571,8 @@ class IndexDatabase:
 
         db_size_bytes = self.db_path.stat().st_size if self.db_path.is_file() else 0
         emit("preparing", "Preparing workspace removal...", 5.0, 0, total_passages)
+        # Always reclaim on-disk memory-mapped vector files for this workspace
+        delete_workspace_vector_store(self.db_path, workspace_id)
 
         # Fast path 1: only workspace -> unlink and recreate DB instantly (0 extra disk space)
         if total_ws == 1:
@@ -613,37 +701,61 @@ class IndexDatabase:
 
     # --- File and passage operations ---
 
+    def _row_to_indexed_file(self, r: sqlite3.Row) -> IndexedFile:
+        return IndexedFile(
+            id=r["id"],
+            workspace_id=r["workspace_id"],
+            file_path=r["file_path"],
+            relative_path=r["relative_path"],
+            filename=r["filename"],
+            extension=r["extension"],
+            size_bytes=r["size_bytes"],
+            mtime_ns=r["mtime_ns"],
+            content_hash=r["content_hash"],
+            status=r["status"],
+            status_message=r["status_message"],
+            passage_count=r["passage_count"],
+            indexed_at=r["indexed_at"],
+            doc_date=r["doc_date"],
+            email_sender=r["email_sender"],
+            email_recipient=r["email_recipient"],
+            email_subject=r["email_subject"],
+            email_timestamp=r["email_timestamp"],
+            ocr_confidence=r["ocr_confidence"],
+            ocr_used=bool(r["ocr_used"]),
+        )
+
     def list_files(self, workspace_id: int) -> list[IndexedFile]:
         with self.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT id, workspace_id, file_path, relative_path, filename, extension,
                        size_bytes, mtime_ns, content_hash, status, status_message,
-                       passage_count, indexed_at
+                       passage_count, indexed_at, doc_date, email_sender, email_recipient,
+                       email_subject, email_timestamp, ocr_confidence, ocr_used
                 FROM files
                 WHERE workspace_id = ?
                 ORDER BY relative_path COLLATE NOCASE
                 """,
                 (workspace_id,),
             ).fetchall()
-        return [
-            IndexedFile(
-                id=r["id"],
-                workspace_id=r["workspace_id"],
-                file_path=r["file_path"],
-                relative_path=r["relative_path"],
-                filename=r["filename"],
-                extension=r["extension"],
-                size_bytes=r["size_bytes"],
-                mtime_ns=r["mtime_ns"],
-                content_hash=r["content_hash"],
-                status=r["status"],
-                status_message=r["status_message"],
-                passage_count=r["passage_count"],
-                indexed_at=r["indexed_at"],
-            )
-            for r in rows
-        ]
+        return [self._row_to_indexed_file(r) for r in rows]
+
+    def list_files_needing_ocr(self, workspace_id: int) -> list[IndexedFile]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, workspace_id, file_path, relative_path, filename, extension,
+                       size_bytes, mtime_ns, content_hash, status, status_message,
+                       passage_count, indexed_at, doc_date, email_sender, email_recipient,
+                       email_subject, email_timestamp, ocr_confidence, ocr_used
+                FROM files
+                WHERE workspace_id = ? AND status = 'needs_ocr'
+                ORDER BY relative_path COLLATE NOCASE
+                """,
+                (workspace_id,),
+            ).fetchall()
+        return [self._row_to_indexed_file(r) for r in rows]
 
     def get_workspace_status_counts(self, workspace_id: int) -> dict[str, int]:
         counts = {"indexed": 0, "skipped": 0, "needs_ocr": 0, "failed": 0, "total_files": 0, "total_passages": 0}
@@ -682,9 +794,17 @@ class IndexDatabase:
         status: str,
         status_message: str,
         passages: list[ExtractedPassage],
+        doc_date: str | None = None,
+        email_sender: str | None = None,
+        email_recipient: str | None = None,
+        email_subject: str | None = None,
+        email_timestamp: str | None = None,
+        ocr_confidence: float | None = None,
+        ocr_used: bool = False,
     ) -> int:
         """Atomically replace a file's metadata and passages (clearing stale passages on failure)."""
         now = utc_now_iso()
+        ocr_used_int = 1 if ocr_used else 0
         with self.connect() as conn:
             existing = conn.execute(
                 "SELECT id FROM files WHERE workspace_id = ? AND file_path = ?",
@@ -702,7 +822,9 @@ class IndexDatabase:
                     UPDATE files
                     SET relative_path = ?, filename = ?, extension = ?,
                         size_bytes = ?, mtime_ns = ?, content_hash = ?,
-                        status = ?, status_message = ?, passage_count = ?, indexed_at = ?
+                        status = ?, status_message = ?, passage_count = ?, indexed_at = ?,
+                        doc_date = ?, email_sender = ?, email_recipient = ?,
+                        email_subject = ?, email_timestamp = ?, ocr_confidence = ?, ocr_used = ?
                     WHERE id = ?
                     """,
                     (
@@ -716,6 +838,13 @@ class IndexDatabase:
                         status_message,
                         len(passages),
                         now,
+                        doc_date,
+                        email_sender,
+                        email_recipient,
+                        email_subject,
+                        email_timestamp,
+                        ocr_confidence,
+                        ocr_used_int,
                         file_id,
                     ),
                 )
@@ -725,8 +854,9 @@ class IndexDatabase:
                     INSERT INTO files (
                         workspace_id, file_path, relative_path, filename, extension,
                         size_bytes, mtime_ns, content_hash, status, status_message,
-                        passage_count, indexed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        passage_count, indexed_at, doc_date, email_sender, email_recipient,
+                        email_subject, email_timestamp, ocr_confidence, ocr_used
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         workspace_id,
@@ -741,6 +871,13 @@ class IndexDatabase:
                         status_message,
                         len(passages),
                         now,
+                        doc_date,
+                        email_sender,
+                        email_recipient,
+                        email_subject,
+                        email_timestamp,
+                        ocr_confidence,
+                        ocr_used_int,
                     ),
                 )
                 file_id = int(cur.lastrowid)
@@ -897,3 +1034,402 @@ class IndexDatabase:
                     (workspace_id,),
                 ).fetchone()
         return int(row["cnt"]) if row else 0
+
+    # --- Structured Search Filter Queries (Phase 2) ---
+
+    def get_workspace_filter_options(self, workspace_id: int) -> dict[str, Any]:
+        """Return available extensions, top-level folders, email senders, date bounds, and OCR count."""
+        with self.connect() as conn:
+            ext_rows = conn.execute(
+                """
+                SELECT DISTINCT extension
+                FROM files
+                WHERE workspace_id = ? AND status = 'indexed'
+                ORDER BY extension ASC
+                """,
+                (workspace_id,),
+            ).fetchall()
+            rel_rows = conn.execute(
+                """
+                SELECT relative_path
+                FROM files
+                WHERE workspace_id = ? AND status = 'indexed'
+                """,
+                (workspace_id,),
+            ).fetchall()
+            sender_rows = conn.execute(
+                """
+                SELECT email_sender, COUNT(*) AS cnt
+                FROM files
+                WHERE workspace_id = ? AND status = 'indexed'
+                  AND email_sender IS NOT NULL AND TRIM(email_sender) != ''
+                GROUP BY email_sender
+                ORDER BY cnt DESC, email_sender COLLATE NOCASE ASC
+                LIMIT 40
+                """,
+                (workspace_id,),
+            ).fetchall()
+            date_row = conn.execute(
+                """
+                SELECT
+                    MIN(COALESCE(doc_date, substr(email_timestamp, 1, 10))) AS min_date,
+                    MAX(COALESCE(doc_date, substr(email_timestamp, 1, 10))) AS max_date,
+                    SUM(CASE WHEN ocr_used = 1 THEN 1 ELSE 0 END) AS ocr_count
+                FROM files
+                WHERE workspace_id = ? AND status = 'indexed'
+                """,
+                (workspace_id,),
+            ).fetchone()
+
+        folders_set: set[str] = set()
+        for r in rel_rows:
+            rel = str(r["relative_path"] or "").replace("\\", "/")
+            if "/" in rel:
+                parts = rel.split("/")
+                if parts[0]:
+                    folders_set.add(parts[0])
+                if len(parts) >= 3 and parts[1]:
+                    folders_set.add(f"{parts[0]}/{parts[1]}")
+
+        return {
+            "extensions": [str(r["extension"]) for r in ext_rows if r["extension"]],
+            "folders": sorted(folders_set, key=str.lower)[:60],
+            "senders": [str(r["email_sender"]) for r in sender_rows],
+            "min_date": date_row["min_date"] if date_row else None,
+            "max_date": date_row["max_date"] if date_row else None,
+            "ocr_file_count": int(date_row["ocr_count"] or 0) if date_row else 0,
+        }
+
+    def list_filtered_passage_ids(
+        self, workspace_id: int, filters: SearchFilters
+    ) -> set[int]:
+        """Return all passage IDs in workspace_id matching structured SearchFilters."""
+        clauses: list[str] = ["f.workspace_id = ?", "f.status = 'indexed'"]
+        params: list[Any] = [workspace_id]
+
+        if filters.date_from and filters.date_from.strip():
+            clauses.append("COALESCE(f.doc_date, substr(f.email_timestamp, 1, 10)) >= ?")
+            params.append(filters.date_from.strip()[:10])
+        if filters.date_to and filters.date_to.strip():
+            clauses.append("COALESCE(f.doc_date, substr(f.email_timestamp, 1, 10)) <= ?")
+            params.append(filters.date_to.strip()[:10])
+        if filters.extensions:
+            clean_exts = [
+                (e.strip().lower() if e.strip().startswith(".") else f".{e.strip().lower()}")
+                for e in filters.extensions
+                if e.strip()
+            ]
+            if clean_exts:
+                ph = ",".join("?" for _ in clean_exts)
+                clauses.append(f"LOWER(f.extension) IN ({ph})")
+                params.extend(clean_exts)
+        if filters.folder_prefix and filters.folder_prefix.strip():
+            pref = filters.folder_prefix.strip().replace("\\", "/").strip("/")
+            if pref:
+                clauses.append(
+                    "(REPLACE(LOWER(f.relative_path), '\\', '/') = LOWER(?) "
+                    "OR REPLACE(LOWER(f.relative_path), '\\', '/') LIKE LOWER(?))"
+                )
+                params.extend([pref, f"{pref}/%"])
+        if filters.sender and filters.sender.strip():
+            pat = f"%{filters.sender.strip()}%"
+            clauses.append(
+                "(LOWER(COALESCE(f.email_sender, '')) LIKE LOWER(?) "
+                "OR LOWER(COALESCE(f.email_recipient, '')) LIKE LOWER(?) "
+                "OR LOWER(COALESCE(f.email_subject, '')) LIKE LOWER(?))"
+            )
+            params.extend([pat, pat, pat])
+        if filters.ocr_only:
+            clauses.append("f.ocr_used = 1")
+
+        where_sql = " AND ".join(clauses)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT p.id
+                FROM passages p
+                JOIN files f ON f.id = p.file_id
+                WHERE {where_sql}
+                """,
+                params,
+            ).fetchall()
+        return {int(r["id"]) for r in rows}
+
+    # --- Persistent Multi-Turn Chat Sessions & History (Phase 3) ---
+
+    def create_chat_session(self, workspace_id: int, title: str = "New Chat") -> ChatSession:
+        cleaned = (title or "New Chat").strip()[:120] or "New Chat"
+        now = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO chat_sessions (workspace_id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (workspace_id, cleaned, now, now),
+            )
+            sid = int(cur.lastrowid)
+        return ChatSession(
+            id=sid,
+            workspace_id=workspace_id,
+            title=cleaned,
+            created_at=now,
+            updated_at=now,
+            message_count=0,
+        )
+
+    def list_chat_sessions(self, workspace_id: int, limit: int = 50) -> list[ChatSession]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.id, s.workspace_id, s.title, s.created_at, s.updated_at,
+                       COUNT(m.id) AS message_count
+                FROM chat_sessions s
+                LEFT JOIN chat_messages m ON m.session_id = s.id
+                WHERE s.workspace_id = ?
+                GROUP BY s.id
+                ORDER BY s.updated_at DESC, s.id DESC
+                LIMIT ?
+                """,
+                (workspace_id, limit),
+            ).fetchall()
+        return [
+            ChatSession(
+                id=int(r["id"]),
+                workspace_id=int(r["workspace_id"]),
+                title=str(r["title"]),
+                created_at=str(r["created_at"]),
+                updated_at=str(r["updated_at"]),
+                message_count=int(r["message_count"]),
+            )
+            for r in rows
+        ]
+
+    def get_chat_session(self, session_id: int) -> ChatSession | None:
+        with self.connect() as conn:
+            r = conn.execute(
+                """
+                SELECT s.id, s.workspace_id, s.title, s.created_at, s.updated_at,
+                       COUNT(m.id) AS message_count
+                FROM chat_sessions s
+                LEFT JOIN chat_messages m ON m.session_id = s.id
+                WHERE s.id = ?
+                GROUP BY s.id
+                """,
+                (session_id,),
+            ).fetchone()
+        if r is None:
+            return None
+        return ChatSession(
+            id=int(r["id"]),
+            workspace_id=int(r["workspace_id"]),
+            title=str(r["title"]),
+            created_at=str(r["created_at"]),
+            updated_at=str(r["updated_at"]),
+            message_count=int(r["message_count"]),
+        )
+
+    def rename_chat_session(self, session_id: int, title: str) -> None:
+        cleaned = (title or "New Chat").strip()[:120] or "New Chat"
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?",
+                (cleaned, now, session_id),
+            )
+
+    def delete_chat_session(self, session_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
+
+    def append_chat_message(
+        self,
+        session_id: int,
+        role: str,
+        content: str,
+        *,
+        mode: str = "ask",
+        status: str | None = None,
+        answer_payload: dict[str, Any] | None = None,
+    ) -> ChatMessage:
+        now = utc_now_iso()
+        payload_json = json.dumps(answer_payload, ensure_ascii=False) if answer_payload is not None else None
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO chat_messages (session_id, role, content, mode, status, answer_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (session_id, role, content, mode, status, payload_json, now),
+            )
+            mid = int(cur.lastrowid)
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+        return ChatMessage(
+            id=mid,
+            session_id=session_id,
+            role=role,
+            content=content,
+            mode=mode,
+            status=status,
+            answer_payload=answer_payload,
+            created_at=now,
+        )
+
+    def list_chat_messages(self, session_id: int, limit: int = 120) -> list[ChatMessage]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, role, content, mode, status, answer_json, created_at
+                FROM chat_messages
+                WHERE session_id = ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (session_id, limit),
+            ).fetchall()
+        out: list[ChatMessage] = []
+        for r in rows:
+            raw_json = r["answer_json"]
+            payload = None
+            if raw_json:
+                try:
+                    payload = json.loads(raw_json)
+                except Exception:
+                    payload = None
+            out.append(
+                ChatMessage(
+                    id=int(r["id"]),
+                    session_id=int(r["session_id"]),
+                    role=str(r["role"]),
+                    content=str(r["content"]),
+                    mode=str(r["mode"]),
+                    status=r["status"],
+                    answer_payload=payload,
+                    created_at=str(r["created_at"]),
+                )
+            )
+        return out
+
+    # --- Main Dashboard Metrics (Phase 5) ---
+
+    def get_workspace_dashboard_stats(self, workspace_id: int) -> dict[str, Any]:
+        """Return rich dashboard metrics: files, folders, storage, OCR status, format breakdown, and errors."""
+        ws = self.get_workspace(workspace_id)
+        if ws is None:
+            raise ValueError(f"Workspace {workspace_id} not found.")
+
+        counts = self.get_workspace_status_counts(workspace_id)
+        with self.connect() as conn:
+            agg = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status = 'indexed' THEN size_bytes ELSE 0 END), 0) AS indexed_bytes,
+                    COALESCE(SUM(size_bytes), 0) AS total_bytes,
+                    SUM(CASE WHEN status = 'indexed' AND ocr_used = 1 THEN 1 ELSE 0 END) AS ocr_done,
+                    AVG(CASE WHEN status = 'indexed' AND ocr_used = 1 AND ocr_confidence IS NOT NULL THEN ocr_confidence END) AS avg_ocr_conf,
+                    SUM(CASE WHEN status = 'indexed' AND ocr_used = 1 AND ocr_confidence IS NOT NULL AND ocr_confidence < 75.0 THEN 1 ELSE 0 END) AS low_ocr_cnt,
+                    MIN(COALESCE(doc_date, substr(email_timestamp, 1, 10))) AS earliest_date,
+                    MAX(COALESCE(doc_date, substr(email_timestamp, 1, 10))) AS latest_date
+                FROM files
+                WHERE workspace_id = ?
+                """,
+                (workspace_id,),
+            ).fetchone()
+
+            ext_rows = conn.execute(
+                """
+                SELECT LOWER(extension) AS ext,
+                       COUNT(*) AS file_count,
+                       COALESCE(SUM(size_bytes), 0) AS bytes,
+                       COALESCE(SUM(passage_count), 0) AS passages
+                FROM files
+                WHERE workspace_id = ? AND status = 'indexed'
+                GROUP BY LOWER(extension)
+                ORDER BY file_count DESC, bytes DESC
+                LIMIT 15
+                """,
+                (workspace_id,),
+            ).fetchall()
+
+            rel_rows = conn.execute(
+                "SELECT relative_path FROM files WHERE workspace_id = ?",
+                (workspace_id,),
+            ).fetchall()
+
+            err_rows = conn.execute(
+                """
+                SELECT id, relative_path, filename, extension, status, status_message, indexed_at
+                FROM files
+                WHERE workspace_id = ? AND status IN ('failed', 'skipped', 'needs_ocr')
+                ORDER BY
+                    CASE status WHEN 'failed' THEN 0 WHEN 'needs_ocr' THEN 1 ELSE 2 END,
+                    relative_path COLLATE NOCASE ASC
+                LIMIT 40
+                """,
+                (workspace_id,),
+            ).fetchall()
+
+            chat_cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM chat_sessions WHERE workspace_id = ?",
+                (workspace_id,),
+            ).fetchone()
+
+        folders: set[str] = set()
+        for r in rel_rows:
+            rel = str(r["relative_path"] or "").replace("\\", "/")
+            if "/" in rel:
+                parent = rel.rsplit("/", 1)[0]
+                folders.add(parent)
+            else:
+                folders.add(".")
+
+        indexed_bytes = int(agg["indexed_bytes"] or 0) if agg else 0
+        total_bytes = int(agg["total_bytes"] or 0) if agg else 0
+        avg_ocr = round(float(agg["avg_ocr_conf"]), 1) if (agg and agg["avg_ocr_conf"] is not None) else None
+
+        return {
+            "workspace": {
+                "id": ws.id,
+                "name": ws.name,
+                "folder_path": ws.folder_path,
+                "last_indexed_at": ws.last_indexed_at,
+                "folder_exists": Path(ws.folder_path).is_dir(),
+            },
+            "counts": counts,
+            "total_folders_scanned": len(folders),
+            "indexed_storage_bytes": indexed_bytes,
+            "indexed_storage_mb": round(indexed_bytes / (1024 ** 2), 2),
+            "indexed_storage_gb": round(indexed_bytes / (1024 ** 3), 3),
+            "total_storage_bytes": total_bytes,
+            "total_storage_mb": round(total_bytes / (1024 ** 2), 2),
+            "ocr_completed_files": int(agg["ocr_done"] or 0) if agg else 0,
+            "avg_ocr_confidence": avg_ocr,
+            "low_ocr_confidence_files": int(agg["low_ocr_cnt"] or 0) if agg else 0,
+            "earliest_doc_date": agg["earliest_date"] if agg else None,
+            "latest_doc_date": agg["latest_date"] if agg else None,
+            "chat_sessions_count": int(chat_cnt_row["cnt"] or 0) if chat_cnt_row else 0,
+            "by_extension": [
+                {
+                    "extension": str(r["ext"] or "(none)"),
+                    "file_count": int(r["file_count"]),
+                    "size_mb": round(int(r["bytes"]) / (1024 ** 2), 2),
+                    "passages": int(r["passages"]),
+                }
+                for r in ext_rows
+            ],
+            "issues": [
+                {
+                    "id": int(r["id"]),
+                    "relative_path": str(r["relative_path"]),
+                    "filename": str(r["filename"]),
+                    "extension": str(r["extension"]),
+                    "status": str(r["status"]),
+                    "status_message": str(r["status_message"]),
+                    "indexed_at": str(r["indexed_at"]),
+                }
+                for r in err_rows
+            ],
+        }
